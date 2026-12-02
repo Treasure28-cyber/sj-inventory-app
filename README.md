@@ -30,19 +30,21 @@ A mobile first inventory app for recording client goods received and dispatched.
    The setup script uses the service role key and the `INITIAL_OWNER_*` values. Keep those values private. Additional users can later be created in Supabase Auth and added by inserting their membership row; no membership screen is needed.
 5. Start the app with `npm run dev`, then open http://localhost:3000.
 
+You do not need to import this app's source code into Supabase to connect it. The Next.js app connects using the project URL and API keys. Apply the SQL migrations to create its database objects; connect the GitHub repository to Vercel later to deploy the web app.
+
 ## Environment variables
 
 | Variable | Used by | Description |
 | --- | --- | --- |
 | `NEXT_PUBLIC_SUPABASE_URL` | Browser and server | Supabase project URL |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Browser and server | Supabase publishable/anon key; table access remains protected by RLS |
-| `SUPABASE_SERVICE_ROLE_KEY` | Server scripts and cron only | Secret key for first-user setup and the scheduled full movement export; never prefix this with `NEXT_PUBLIC_` |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Browser and server | Supabase publishable key; table access remains protected by RLS |
+| `SUPABASE_SECRET_KEY` | Server scripts and cron only | Secret key for first-user setup and the scheduled full movement export; never prefix this with `NEXT_PUBLIC_` |
 | `INITIAL_OWNER_EMAIL` | First-user script | Email for the first account |
 | `INITIAL_OWNER_PASSWORD` | First-user script | Strong password for the first account |
 | `INITIAL_WORKSPACE_NAME` | First-user script | Initial workspace name |
 | `CRON_SECRET` | Vercel cron route | Long random bearer secret used to authorize the nightly CSV export |
 
-Generate a cron secret with `openssl rand -base64 32` or another secure random generator. Do not commit `.env.local` or production secrets.
+The app also accepts the legacy `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` names as fallbacks. Generate a cron secret with `openssl rand -base64 32` or another secure random generator. Do not commit `.env.local` or production secrets.
 
 ## PWA and offline use
 

@@ -7,9 +7,9 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   }
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
   if (!url || !key) {
-    return new NextResponse("Supabase is not configured. Set the public Supabase environment variables.", { status: 500 });
+    return new NextResponse("Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY.", { status: 500 });
   }
 
   let response = NextResponse.next({ request });

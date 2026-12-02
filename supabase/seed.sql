@@ -13,8 +13,12 @@ declare
 begin
   select id into seed_user_id from auth.users order by created_at limit 1;
   if seed_user_id is null then raise exception 'Create an Auth user before running this seed'; end if;
-  insert into public.workspaces(name) values ('SJ Demo Workspace') returning id into seed_workspace_id;
-  insert into public.members(workspace_id, user_id, role) values (seed_workspace_id, seed_user_id, 'owner');
+  select workspace_id into seed_workspace_id
+    from public.members where user_id = seed_user_id order by created_at limit 1;
+  if seed_workspace_id is null then
+    insert into public.workspaces(name, created_by) values ('SJ Demo Workspace', seed_user_id) returning id into seed_workspace_id;
+    insert into public.members(workspace_id, user_id, role) values (seed_workspace_id, seed_user_id, 'owner');
+  end if;
   insert into public.clients(workspace_id, name, contact) values (seed_workspace_id, 'Northstar Foods', 'ops@northstar.example') returning id into northstar_id;
   insert into public.clients(workspace_id, name, contact) values (seed_workspace_id, 'Greenfield Market', 'warehouse@greenfield.example') returning id into greenfield_id;
   insert into public.items(workspace_id, client_id, name, sku, unit, reorder_level) values (seed_workspace_id, northstar_id, 'Cartons', 'NS-CARTON', 'units', 30) returning id into cartons_id;

@@ -26,8 +26,8 @@ export default defineConfig({
       timeout: 30_000,
       env: {
         NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:54321",
-        NEXT_PUBLIC_SUPABASE_ANON_KEY: "e2e-anon-key",
-        SUPABASE_SERVICE_ROLE_KEY: "e2e-service-key",
+        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "e2e-anon-key",
+        SUPABASE_SECRET_KEY: "e2e-service-key",
         CRON_SECRET: "e2e-cron-secret",
       },
     },

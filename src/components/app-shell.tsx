@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { RecordPage } from "@/components/record-page";
 import { WorkspacePage } from "@/components/workspace-page";
-import { ArrowLeftRight, Boxes, ClipboardList, LayoutDashboard, Package, Settings, Truck } from "lucide-react";
+import { ArrowLeftRight, Boxes, ClipboardList, LayoutDashboard, Package, Plus, Settings, Truck } from "lucide-react";
 
 const navigation = [
   { label: "Home", href: "/", icon: LayoutDashboard },
@@ -11,8 +11,9 @@ const navigation = [
   { label: "Reports", href: "/reports", icon: Package },
 ];
 
-function NavLinks({ section, mobile = false }: { section: string; mobile?: boolean }) {
-  return navigation.map(({ label, href, icon: Icon }) => {
+function NavLinks({ section, mobile = false, labels }: { section: string; mobile?: boolean; labels?: string[] }) {
+  const links = labels ? navigation.filter(({ label }) => labels.includes(label)) : navigation;
+  return links.map(({ label, href, icon: Icon }) => {
     const active = section === label;
     return <Link key={label} href={href} aria-current={active ? "page" : undefined} className={`flex min-h-12 items-center gap-3 rounded-xl px-3 text-sm font-medium transition-colors ${mobile ? `min-h-14 flex-1 flex-col justify-center gap-1 px-1 text-[11px] ${active ? "text-primary" : "text-muted hover:text-foreground"}` : `${active ? "bg-surface text-primary-dark" : "text-muted hover:bg-surface hover:text-foreground"}`}`}>
       <Icon size={mobile ? 20 : 19} strokeWidth={active ? 2.2 : 1.8} aria-hidden="true" /><span>{label}</span>
@@ -45,7 +46,16 @@ export function AppShell({ section = "Home" }: { section?: string }) {
         {section === "Home" ? <WorkspacePage section="Home" /> : section === "Record" ? <RecordPage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}
       </main>
     </div>
-    <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-30 flex border-t border-border bg-white px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1 lg:hidden"><NavLinks section={section} mobile /></nav>
+    <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-white px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1 lg:hidden">
+      <div className="relative grid h-[68px] grid-cols-5 items-end">
+        <NavLinks section={section} mobile labels={["Home", "Stock"]} />
+        <Link href="/record" aria-label="Record a stock movement" aria-current={section === "Record" ? "page" : undefined} className="relative z-10 -translate-y-2 flex flex-col items-center gap-1 text-[11px] font-semibold text-primary">
+          <span className="flex size-14 items-center justify-center rounded-full bg-primary text-white shadow-[0_5px_14px_rgba(37,99,235,0.35)]"><Plus size={26} strokeWidth={2.5} /></span>
+          <span>Record</span>
+        </Link>
+        <NavLinks section={section} mobile labels={["History", "Reports"]} />
+      </div>
+    </nav>
   </div>;
 }
 
