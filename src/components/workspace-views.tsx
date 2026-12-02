@@ -1,0 +1,751 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  AlertCircle,
+  ArrowDownToLine,
+  ArrowLeftRight,
+  ArrowUpFromLine,
+  Boxes,
+  Check,
+  ChevronDown,
+  Clock3,
+  LoaderCircle,
+  Search,
+  X,
+} from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+import { inventoryDb, type CachedClient, type CachedItem, type LocalMovement } from "@/lib/inventory-db";
+import { syncPendingMovements } from "@/lib/movement-sync";
+import { ExportButtons } from "@/components/export-buttons";
+import type { ExportColumn, ExportGroup, ExportRow } from "@/lib/export-types";
+
+type MovementType = "in" | "out" | "adjust";
+type Section = "Home" | "Stock" | "History" | "Reports";
+
+interface MovementRow {
+  id: string;
+  workspaceId: string;
+  itemId: string;
+  userId: string;
+  type: MovementType;
+  qty: number;
+  reference: string | null;
+  destination: string | null;
+  note: string | null;
+  createdAt: string;
+  deviceTime: string | null;
+  syncStatus?: LocalMovement["syncStatus"];
+  syncError?: string;
+  includedInBase?: boolean;
+}
+
+function localDateInput(date: Date) {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 10);
+}
+
+function dateStart(value: string) {
+  return new Date(`${value}T00:00:00`).toISOString();
+}
+
+function dateAfterEnd(value: string) {
+  const end = new Date(`${value}T00:00:00`);
+  end.setDate(end.getDate() + 1);
+  return end.toISOString();
+}
+
+function signedQty(movement: Pick<MovementRow, "type" | "qty">) {
+  if (movement.type === "out") return -movement.qty;
+  return movement.qty;
+}
+
+function formatQuantity(quantity: number) {
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format(quantity);
+}
+
+function useInventorySnapshot() {
+  const supabase = useMemo(() => createClient(), []);
+  const [clients, setClients] = useState<CachedClient[]>([]);
+  const [items, setItems] = useState<CachedItem[]>([]);
+  const [movements, setMovements] = useState<MovementRow[]>([]);
+  const [workspaceId, setWorkspaceId] = useState("");
+  const [userId, setUserId] = useState("");
+  const [online, setOnline] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const refreshLocal = useCallback(async (workspaceOverride?: string) => {
+    const [storedWorkspace, storedUser] = await Promise.all([
+      inventoryDb.settings.get("workspaceId"),
+      inventoryDb.settings.get("userId"),
+    ]);
+    const targetWorkspace = workspaceOverride || storedWorkspace?.value || "";
+    if (!targetWorkspace) return;
+    const [cachedClients, cachedItems, cachedMovements] = await Promise.all([
+      inventoryDb.clients.where("workspaceId").equals(targetWorkspace).toArray(),
+      inventoryDb.items.where("workspaceId").equals(targetWorkspace).toArray(),
+      inventoryDb.movements.where("workspaceId").equals(targetWorkspace).toArray(),
+    ]);
+    setWorkspaceId(targetWorkspace);
+    if (storedUser?.value) setUserId(storedUser.value);
+    setClients(cachedClients.sort((a, b) => a.name.localeCompare(b.name)));
+    setItems(cachedItems.sort((a, b) => a.name.localeCompare(b.name)));
+    setMovements(cachedMovements);
+  }, []);
+
+  const refreshOnline = useCallback(async () => {
+    if (!navigator.onLine) return;
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.user) return;
+    const { data: member, error: memberError } = await supabase.from("members")
+      .select("workspace_id").eq("user_id", session.user.id).limit(1).maybeSingle();
+    if (memberError) throw memberError;
+    if (!member) throw new Error("Your account is not linked to a workspace.");
+    const currentWorkspace = member.workspace_id as string;
+
+    const queuedLocal = await inventoryDb.movements.where("workspaceId").equals(currentWorkspace)
+      .filter((movement) => movement.syncStatus !== "synced").toArray();
+    let confirmedIds: string[] = [];
+    if (queuedLocal.length) {
+      const { data: confirmed } = await supabase.from("movements").select("id")
+        .eq("workspace_id", currentWorkspace).in("id", queuedLocal.map((movement) => movement.id));
+      confirmedIds = (confirmed ?? []).map((row) => row.id as string);
+    }
+
+    const [clientResult, itemResult, levelsResult] = await Promise.all([
+      supabase.from("clients").select("id,workspace_id,name").eq("workspace_id", currentWorkspace).order("name"),
+      supabase.from("items").select("id,workspace_id,client_id,name,sku,unit,reorder_level").eq("workspace_id", currentWorkspace).order("name"),
+      supabase.from("stock_levels").select("item_id,on_hand").eq("workspace_id", currentWorkspace),
+    ]);
+    if (clientResult.error) throw clientResult.error;
+    if (itemResult.error) throw itemResult.error;
+    if (levelsResult.error) throw levelsResult.error;
+    const levels = new Map(levelsResult.data.map((row) => [row.item_id, Number(row.on_hand)]));
+    const nextClients: CachedClient[] = clientResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name }));
+    const nextItems: CachedItem[] = itemResult.data.map((row) => ({
+      id: row.id,
+      workspaceId: row.workspace_id,
+      clientId: row.client_id,
+      name: row.name,
+      sku: row.sku,
+      unit: row.unit,
+      reorderLevel: Number(row.reorder_level),
+      onHand: levels.get(row.id) ?? 0,
+    }));
+
+    await inventoryDb.transaction("rw", inventoryDb.clients, inventoryDb.items, inventoryDb.movements, inventoryDb.settings, async () => {
+      await inventoryDb.clients.where("workspaceId").equals(currentWorkspace).delete();
+      await inventoryDb.items.where("workspaceId").equals(currentWorkspace).delete();
+      await inventoryDb.clients.bulkPut(nextClients);
+      await inventoryDb.items.bulkPut(nextItems);
+      await inventoryDb.settings.bulkPut([
+        { key: "workspaceId", value: currentWorkspace },
+        { key: "userId", value: session.user.id },
+      ]);
+      const synced = await inventoryDb.movements.where("workspaceId").equals(currentWorkspace)
+        .filter((movement) => movement.syncStatus === "synced").toArray();
+      for (const movement of synced) await inventoryDb.movements.update(movement.id, { includedInBase: true });
+      for (const movementId of confirmedIds) {
+        await inventoryDb.movements.update(movementId, { syncStatus: "synced", syncError: undefined, includedInBase: true });
+      }
+    });
+
+    await refreshLocal(currentWorkspace);
+    setUserId(session.user.id);
+    setOnline(true);
+    setError("");
+  }, [refreshLocal, supabase]);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        setOnline(navigator.onLine);
+        await refreshLocal();
+        const cachedWorkspace = await inventoryDb.settings.get("workspaceId");
+        if (navigator.onLine) await refreshOnline();
+        else if (!cachedWorkspace) setError("Connect once to load workspace data for offline use.");
+      } catch {
+        if (alive) setError(navigator.onLine ? "Could not refresh workspace data. Showing saved data." : "Showing saved data from this device.");
+      } finally {
+        if (alive) setLoading(false);
+      }
+    };
+    const handleOnline = () => {
+      if (!navigator.onLine) {
+        setOnline(false);
+        return;
+      }
+      setOnline(true);
+      void refreshOnline().catch(() => setError("Could not refresh workspace data. Showing saved data."));
+    };
+    const handleOffline = () => setOnline(false);
+    const handleLocalUpdate = () => { void refreshLocal(); };
+    void load();
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("focus", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("sj-inventory-updated", handleLocalUpdate);
+    return () => {
+      alive = false;
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("focus", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("sj-inventory-updated", handleLocalUpdate);
+    };
+  }, [refreshLocal, refreshOnline]);
+
+  const visibleItems = useMemo(() => {
+    const localDelta = new Map<string, number>();
+    for (const movement of movements) {
+      if (movement.includedInBase) continue;
+      localDelta.set(movement.itemId, (localDelta.get(movement.itemId) ?? 0) + signedQty(movement));
+    }
+    return items.map((item) => ({ ...item, onHand: item.onHand + (localDelta.get(item.id) ?? 0) }));
+  }, [items, movements]);
+
+  return { supabase, clients, items: visibleItems, movements, workspaceId, userId, online, loading, error, refreshLocal };
+}
+
+export function WorkspaceViews({ section }: { section: Section }) {
+  const data = useInventorySnapshot();
+  if (data.loading && !data.workspaceId) return <div className="flex min-h-[50vh] flex-col items-center justify-center text-center"><LoaderCircle size={25} className="animate-spin text-primary" /><p className="mt-4 text-sm font-medium text-foreground">Loading workspace inventory…</p></div>;
+  if (section === "Home") return <HomeDashboard data={data} />;
+  if (section === "Stock") return <StockBrowser data={data} />;
+  if (section === "History") return <MovementHistory data={data} />;
+  return <DailyReports data={data} />;
+}
+
+type InventoryData = ReturnType<typeof useInventorySnapshot>;
+
+function StatCard({ label, value, detail, icon: Icon, tone = "blue" }: {
+  label: string;
+  value: string;
+  detail: string;
+  icon: typeof Boxes;
+  tone?: "blue" | "slate";
+}) {
+  return <section className="rounded-2xl border border-border bg-white p-5 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-6">
+    <div className="flex items-start justify-between gap-3"><div><p className="text-sm font-medium text-muted">{label}</p><p className="mt-3 text-3xl font-semibold tracking-tight text-foreground">{value}</p><p className="mt-2 text-xs text-muted">{detail}</p></div><span className={`rounded-xl p-3 ${tone === "blue" ? "bg-surface text-primary" : "bg-slate-100 text-slate-700"}`}><Icon size={21} /></span></div>
+  </section>;
+}
+
+function HomeDashboard({ data }: { data: InventoryData }) {
+  const [todayRows, setTodayRows] = useState<MovementRow[]>([]);
+  const [recentRows, setRecentRows] = useState<MovementRow[]>([]);
+  const [metricError, setMetricError] = useState("");
+  const today = new Date();
+  const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(today);
+  const byItem = new Map(data.items.map((item) => [item.id, item]));
+  const byClient = new Map(data.clients.map((client) => [client.id, client]));
+  const localToday = data.movements.filter((row) => (!data.online || !row.includedInBase) && new Date(row.createdAt).toDateString() === today.toDateString());
+  const combinedToday = [...todayRows, ...localToday.filter((row) => !todayRows.some((serverRow) => serverRow.id === row.id))];
+  const received = combinedToday.filter((row) => row.type === "in").reduce((sum, row) => sum + row.qty, 0);
+  const dispatched = combinedToday.filter((row) => row.type === "out").reduce((sum, row) => sum + row.qty, 0);
+  const totalOnHand = data.items.reduce((sum, item) => sum + item.onHand, 0);
+  const lowStock = data.items.filter((item) => item.onHand <= item.reorderLevel).sort((a, b) => a.onHand - b.onHand);
+  const shownRecent = [...recentRows, ...data.movements.filter((row) => !data.online || row.syncStatus !== "synced")]
+    .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+
+  useEffect(() => {
+    if (!data.workspaceId || !data.online) return;
+    let alive = true;
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const tomorrow = new Date(todayStart);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const load = async () => {
+      try {
+        const loadToday = async () => {
+          const collected: Record<string, unknown>[] = [];
+          for (let offset = 0; ; offset += 1000) {
+            const result = await data.supabase.from("movements")
+              .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+              .eq("workspace_id", data.workspaceId).gte("created_at", todayStart.toISOString()).lt("created_at", tomorrow.toISOString())
+              .order("created_at", { ascending: false }).range(offset, offset + 999);
+            if (result.error) throw result.error;
+            collected.push(...result.data);
+            if (result.data.length < 1000) break;
+          }
+          return collected;
+        };
+        const [dayRows, recentResult] = await Promise.all([
+          loadToday(),
+          data.supabase.from("movements").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+            .eq("workspace_id", data.workspaceId).order("created_at", { ascending: false }).limit(5),
+        ]);
+        if (recentResult.error) throw recentResult.error;
+        const toRow = (row: Record<string, unknown>): MovementRow => ({
+          id: String(row.id), workspaceId: String(row.workspace_id), itemId: String(row.item_id), userId: String(row.user_id),
+          type: row.type as MovementType, qty: Number(row.qty), reference: row.reference as string | null,
+          destination: row.destination as string | null, note: row.note as string | null, createdAt: String(row.created_at),
+          deviceTime: row.device_time as string | null, syncStatus: "synced", includedInBase: true,
+        });
+        if (alive) {
+          setTodayRows(dayRows.map((row) => toRow(row)));
+          setRecentRows(recentResult.data.map((row) => toRow(row)));
+          setMetricError("");
+        }
+      } catch {
+        if (alive) setMetricError("Daily totals are based on movements saved on this device while offline.");
+      }
+    };
+    void load();
+    return () => { alive = false; };
+  }, [data.movements, data.online, data.supabase, data.workspaceId]);
+
+  return <>
+    <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+      <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
+      <Link href="/record" className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-primary-dark"><ArrowLeftRight size={18} /> Record movement</Link>
+    </div>
+    {(data.error || metricError) && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{data.error || metricError}</p>}
+    <div className="mt-7 grid gap-4 sm:grid-cols-3">
+      <StatCard label="Today in" value={formatQuantity(received)} detail="Units received today" icon={ArrowDownToLine} />
+      <StatCard label="Today out" value={formatQuantity(dispatched)} detail="Units dispatched today" icon={ArrowUpFromLine} tone="slate" />
+      <StatCard label="Total on hand" value={formatQuantity(totalOnHand)} detail={`Across ${data.items.length} inventory items`} icon={Boxes} />
+    </div>
+
+    <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.9fr)]">
+      <section className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
+        <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4 sm:px-6"><div><h2 className="font-semibold text-foreground">Low stock</h2><p className="mt-1 text-xs text-muted">At or below the reorder level</p></div><Link href="/stock" className="whitespace-nowrap text-sm font-semibold text-primary hover:text-primary-dark">View stock</Link></div>
+        {lowStock.length ? <ul className="divide-y divide-border">{lowStock.slice(0, 8).map((item) => {
+          const client = byClient.get(item.clientId);
+          return <li key={item.id} className="flex items-center justify-between gap-4 px-5 py-3.5 sm:px-6"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item.name}</p><p className="mt-0.5 truncate text-xs text-muted">{client?.name ?? "Client"} · Reorder at {formatQuantity(item.reorderLevel)}</p></div><span className="shrink-0 rounded-lg bg-amber-50 px-2.5 py-1.5 text-sm font-semibold text-warning">{formatQuantity(item.onHand)} {item.unit}</span></li>;
+        })}</ul> : <div className="px-6 py-10 text-center"><span className="mx-auto flex size-11 items-center justify-center rounded-xl bg-blue-50 text-primary"><Check size={21} /></span><p className="mt-3 text-sm font-semibold text-foreground">Stock levels look good</p><p className="mt-1 text-xs text-muted">No items are at or below their reorder level.</p></div>}
+      </section>
+
+      <section className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
+        <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4 sm:px-6"><div><h2 className="font-semibold text-foreground">Recent movements</h2><p className="mt-1 text-xs text-muted">Latest recorded activity</p></div><Link href="/history" className="whitespace-nowrap text-sm font-semibold text-primary hover:text-primary-dark">View history</Link></div>
+        {shownRecent.length ? <ul className="divide-y divide-border">{shownRecent.map((movement) => {
+          const item = byItem.get(movement.itemId);
+          const client = item ? byClient.get(item.clientId) : undefined;
+          const impact = signedQty(movement);
+          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{item?.name ?? "Item"} · {new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(movement.createdAt))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
+        })}</ul> : <p className="px-6 py-10 text-center text-sm text-muted">No movements recorded yet.</p>}
+      </section>
+    </div>
+    {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading latest inventory…</p>}
+  </>;
+}
+
+interface DailyRow {
+  workspaceId: string;
+  date: string;
+  clientId: string;
+  clientName: string;
+  itemId: string;
+  itemName: string;
+  unit: string;
+  opening: number;
+  in: number;
+  out: number;
+  closing: number;
+}
+
+const reportColumns: ExportColumn[] = [
+  { key: "item", header: "Item", width: 38 },
+  { key: "opening", header: "Opening", width: 15 },
+  { key: "in", header: "In", width: 14 },
+  { key: "out", header: "Out", width: 14 },
+  { key: "closing", header: "Closing", width: 19 },
+];
+
+function dailyReportGroups(rows: DailyRow[]): ExportGroup[] {
+  const grouped = new Map<string, ExportRow[]>();
+  for (const row of rows) {
+    const data = grouped.get(row.clientName) ?? [];
+    data.push({ item: `${row.itemName} (${row.unit})`, opening: row.opening, in: row.in, out: row.out, closing: row.closing });
+    grouped.set(row.clientName, data);
+  }
+  return [...grouped.entries()].map(([name, groupedRows]) => ({ name, rows: groupedRows }));
+}
+
+function DailyReports({ data }: { data: InventoryData }) {
+  const [date, setDate] = useState(() => localDateInput(new Date()));
+  const [clientFilter, setClientFilter] = useState("");
+  const [rows, setRows] = useState<DailyRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [reportError, setReportError] = useState("");
+  const [requestKey, setRequestKey] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      if (!data.workspaceId) return;
+      if (!data.online) {
+        setRows([]);
+        setReportError("Connect to load a daily closing report from Supabase.");
+        return;
+      }
+      setLoading(true);
+      setReportError("");
+      try {
+        const allRows: DailyRow[] = [];
+        for (let offset = 0; ; offset += 1000) {
+          let query = data.supabase.from("daily_closing").select("*")
+            .eq("workspace_id", data.workspaceId).eq("date", date)
+            .order("client_name").order("item_name")
+            .range(offset, offset + 999);
+          if (clientFilter) query = query.eq("client_id", clientFilter);
+          const result = await query;
+          if (result.error) throw result.error;
+          allRows.push(...result.data.map((row) => ({
+            workspaceId: row.workspace_id,
+            date: row.date,
+            clientId: row.client_id,
+            clientName: row.client_name,
+            itemId: row.item_id,
+            itemName: row.item_name,
+            unit: row.unit,
+            opening: Number(row.opening),
+            in: Number(row.in),
+            out: Number(row.out),
+            closing: Number(row.closing),
+          })));
+          if (result.data.length < 1000) break;
+        }
+        if (alive) setRows(allRows);
+      } catch {
+        if (alive) {
+          setRows([]);
+          setReportError("Could not load the daily closing view. Check your connection and try again.");
+        }
+      } finally {
+        if (alive) setLoading(false);
+      }
+    };
+    void load();
+    return () => { alive = false; };
+  }, [clientFilter, data.online, data.supabase, data.workspaceId, date, requestKey]);
+
+  const groups = useMemo(() => dailyReportGroups(rows), [rows]);
+  const filename = `daily-closing-${date}${clientFilter ? `-${data.clients.find((client) => client.id === clientFilter)?.name ?? "client"}` : ""}`
+    .toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-");
+
+  return <>
+    <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><p className="text-sm font-medium text-primary">Reports</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Daily closing</h1><p className="mt-1.5 text-sm text-muted">Opening, incoming, outgoing, and closing stock by client.</p></div><ExportButtons title="Daily closing report" subtitle={`Date: ${date}`} filename={filename} columns={reportColumns} groups={groups} disabled={loading || Boolean(reportError)} /></div>
+    {data.error && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{data.error}</p>}
+    <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
+      <div className="grid gap-3 sm:grid-cols-[220px_minmax(220px,1fr)_auto] sm:items-end">
+        <div><label htmlFor="report-date" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Report date</label><input id="report-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} className="h-12 w-full rounded-xl border border-border px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+        <div><label htmlFor="report-client" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Client <span className="font-normal normal-case">· optional</span></label><div className="relative"><select id="report-client" value={clientFilter} onChange={(event) => setClientFilter(event.target.value)} className="h-12 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100"><option value="">All clients</option>{data.clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><ChevronDown size={17} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div></div>
+        <button type="button" onClick={() => setRequestKey((key) => key + 1)} disabled={loading} className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface disabled:opacity-60">{loading ? <LoaderCircle size={16} className="animate-spin" /> : <Search size={16} />} Refresh</button>
+      </div>
+    </section>
+    {reportError && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{reportError}</p>}
+    <div className="mt-5 space-y-5">
+      {groups.map((group) => {
+        const clientRows = rows.filter((row) => row.clientName === group.name);
+        const totalOpening = clientRows.reduce((sum, row) => sum + row.opening, 0);
+        const totalIn = clientRows.reduce((sum, row) => sum + row.in, 0);
+        const totalOut = clientRows.reduce((sum, row) => sum + row.out, 0);
+        const totalClosing = clientRows.reduce((sum, row) => sum + row.closing, 0);
+        return <section key={group.name} className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]"><div className="flex items-center justify-between gap-3 border-b border-border bg-surface px-5 py-4"><div><h2 className="font-semibold text-primary-dark">{group.name}</h2><p className="mt-1 text-xs text-muted">{date} · {group.rows.length} {group.rows.length === 1 ? "item" : "items"}</p></div><span className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-primary-dark">Closing {formatQuantity(totalClosing)}</span></div><div className="overflow-x-auto"><table className="w-full min-w-[620px] text-left text-sm"><thead className="bg-white text-xs uppercase tracking-wide text-muted"><tr>{["Item", "Opening", "In", "Out", "Closing"].map((header) => <th key={header} className="px-5 py-3 font-semibold">{header}</th>)}</tr></thead><tbody className="divide-y divide-border">{clientRows.map((row) => <tr key={row.itemId} className="hover:bg-slate-50"><td className="px-5 py-3.5"><p className="font-medium text-foreground">{row.itemName}</p><p className="mt-0.5 text-xs text-muted">{row.unit}</p></td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.opening)}</td><td className="px-5 py-3.5 font-medium text-primary">{formatQuantity(row.in)}</td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.out)}</td><td className="px-5 py-3.5 font-semibold text-foreground">{formatQuantity(row.closing)}</td></tr>)}</tbody><tfoot className="border-t border-border bg-surface font-semibold text-primary-dark"><tr><td className="px-5 py-3.5">Total</td><td className="px-5 py-3.5">{formatQuantity(totalOpening)}</td><td className="px-5 py-3.5">{formatQuantity(totalIn)}</td><td className="px-5 py-3.5">{formatQuantity(totalOut)}</td><td className="px-5 py-3.5">{formatQuantity(totalClosing)}</td></tr></tfoot></table></div></section>;
+      })}
+    </div>
+    {!loading && !groups.length && !reportError && <div className="mt-5 rounded-2xl border border-border bg-white px-6 py-14 text-center"><Boxes size={28} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">No closing rows for this selection</p><p className="mt-1 text-sm text-muted">Choose another date or client.</p></div>}
+    {loading && <p className="mt-5 flex items-center justify-center gap-2 text-sm text-muted"><LoaderCircle size={16} className="animate-spin" /> Loading daily closing…</p>}
+  </>;
+}
+
+function StockBrowser({ data }: { data: InventoryData }) {
+  const [clientFilter, setClientFilter] = useState("");
+  const [query, setQuery] = useState("");
+  const clientById = new Map(data.clients.map((client) => [client.id, client]));
+  const filtered = data.items.filter((item) => {
+    if (clientFilter && item.clientId !== clientFilter) return false;
+    const text = query.trim().toLowerCase();
+    return !text || item.name.toLowerCase().includes(text) || (item.sku ?? "").toLowerCase().includes(text) || (clientById.get(item.clientId)?.name ?? "").toLowerCase().includes(text);
+  }).sort((a, b) => (clientById.get(a.clientId)?.name ?? "").localeCompare(clientById.get(b.clientId)?.name ?? "") || a.name.localeCompare(b.name));
+  const grouped = new Map<string, typeof filtered>();
+  for (const item of filtered) grouped.set(item.clientId, [...(grouped.get(item.clientId) ?? []), item]);
+
+  return <>
+    <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><p className="text-sm font-medium text-primary">Inventory</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Stock by client</h1><p className="mt-1.5 text-sm text-muted">Search items and see current on-hand quantities.</p></div><Link href="/record" className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowLeftRight size={17} /> Record movement</Link></div>
+    {data.error && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{data.error}</p>}
+    <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_250px]">
+        <div className="relative"><Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search item, SKU, or client" className="h-12 w-full rounded-xl border border-border pl-11 pr-4 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+        <div className="relative"><select value={clientFilter} onChange={(event) => setClientFilter(event.target.value)} className="h-12 w-full appearance-none rounded-xl border border-border bg-white px-4 pr-10 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100"><option value="">All clients</option>{data.clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><ChevronDown size={17} className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-muted" /></div>
+      </div>
+    </section>
+    <div className="mt-5 space-y-5">{Array.from(grouped.entries()).map(([clientId, clientItems]) => <section key={clientId} className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]"><div className="flex items-center justify-between border-b border-border bg-surface px-5 py-4"><div><h2 className="font-semibold text-primary-dark">{clientById.get(clientId)?.name ?? "Client"}</h2><p className="mt-0.5 text-xs text-muted">{clientItems.length} {clientItems.length === 1 ? "item" : "items"}</p></div></div><div className="divide-y divide-border">{clientItems.map((item) => <div key={item.id} className="flex items-center justify-between gap-4 px-5 py-4"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item.name}</p><p className="mt-1 truncate text-xs text-muted">{item.sku ? `${item.sku} · ` : ""}{item.unit}{item.reorderLevel > 0 ? ` · Reorder at ${formatQuantity(item.reorderLevel)}` : ""}</p></div><div className="shrink-0 text-right"><p className={`text-base font-semibold ${item.onHand <= item.reorderLevel ? "text-warning" : "text-foreground"}`}>{formatQuantity(item.onHand)} <span className="text-xs font-medium text-muted">{item.unit}</span></p>{item.onHand <= item.reorderLevel && <p className="mt-0.5 text-[11px] font-medium text-warning">Low stock</p>}</div></div>)}</div></section>)}</div>
+    {!filtered.length && <div className="mt-6 rounded-2xl border border-border bg-white px-6 py-12 text-center"><Boxes size={27} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">No items found</p><p className="mt-1 text-sm text-muted">Try a different search or client.</p></div>}
+    {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading stock…</p>}
+  </>;
+}
+
+function MovementHistory({ data }: { data: InventoryData }) {
+  const [clientFilter, setClientFilter] = useState("");
+  const [itemFilter, setItemFilter] = useState("");
+  const [typeFilter, setTypeFilter] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [page, setPage] = useState(0);
+  const [rows, setRows] = useState<MovementRow[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [fetching, setFetching] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [correcting, setCorrecting] = useState<MovementRow | null>(null);
+  const [adjustQty, setAdjustQty] = useState("");
+  const [reason, setReason] = useState("");
+  const [correctingBusy, setCorrectingBusy] = useState(false);
+  const [correctError, setCorrectError] = useState("");
+  const [correctMessage, setCorrectMessage] = useState("");
+  const [queueCount, setQueueCount] = useState(0);
+  const itemById = new Map(data.items.map((item) => [item.id, item]));
+  const clientById = new Map(data.clients.map((client) => [client.id, client]));
+  const clientItems = data.items.filter((item) => !clientFilter || item.clientId === clientFilter);
+  const historyExportColumns: ExportColumn[] = [
+    { key: "date", header: "Date", width: 16 },
+    { key: "item", header: "Item", width: 22 },
+    { key: "type", header: "Type", width: 9 },
+    { key: "quantity", header: "Quantity", width: 13 },
+    { key: "reference", header: "Reference", width: 12 },
+    { key: "destination", header: "Destination", width: 12 },
+    { key: "note", header: "Note / reason", width: 16 },
+  ];
+
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      setFetching(true);
+      setHistoryError("");
+      if (page === 0) setRows([]);
+      try {
+        let fetched: MovementRow[] = [];
+        let nextHasMore = false;
+        if (data.online && data.workspaceId) {
+          let query = data.supabase.from("movements")
+            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+            .eq("workspace_id", data.workspaceId)
+            .order("created_at", { ascending: false })
+            .range(page * 100, page * 100 + 99);
+          if (itemFilter) query = query.eq("item_id", itemFilter);
+          if (typeFilter) query = query.eq("type", typeFilter);
+          if (fromDate) query = query.gte("created_at", dateStart(fromDate));
+          if (toDate) query = query.lt("created_at", dateAfterEnd(toDate));
+          const { data: remote, error } = await query;
+          if (error) throw error;
+          fetched = remote.map((row) => ({
+            id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
+            type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
+            note: row.note, createdAt: row.created_at, deviceTime: row.device_time, syncStatus: "synced", includedInBase: true,
+          }));
+          nextHasMore = remote.length === 100;
+          await inventoryDb.movements.bulkPut(fetched as LocalMovement[]);
+        } else {
+          fetched = data.movements;
+          nextHasMore = false;
+        }
+        const queued = data.movements.filter((movement) => movement.syncStatus !== "synced");
+        const ids = new Set(fetched.map((row) => row.id));
+        fetched = [...fetched, ...queued.filter((row) => !ids.has(row.id))]
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        if (active) {
+          setRows((current) => {
+            if (page === 0) return fetched;
+            const existingIds = new Set(current.map((row) => row.id));
+            return [...current, ...fetched.filter((row) => !existingIds.has(row.id))]
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          });
+          setHasMore(nextHasMore);
+          setQueueCount(queued.filter((row) => row.syncStatus !== "synced").length);
+        }
+      } catch {
+        if (active) {
+          setHistoryError("Could not load the latest history. Showing movements saved on this device.");
+          setRows([...data.movements].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+          setHasMore(false);
+        }
+      } finally {
+        if (active) setFetching(false);
+      }
+    };
+    void load();
+    return () => { active = false; };
+  }, [data.movements, data.online, data.supabase, data.workspaceId, fromDate, itemFilter, page, typeFilter, toDate]);
+
+  const visibleRows = rows.filter((row) => {
+    const item = itemById.get(row.itemId);
+    if (clientFilter && item?.clientId !== clientFilter) return false;
+    if (itemFilter && row.itemId !== itemFilter) return false;
+    if (typeFilter && row.type !== typeFilter) return false;
+    if (fromDate && new Date(row.createdAt) < new Date(dateStart(fromDate))) return false;
+    if (toDate && new Date(row.createdAt) >= new Date(dateAfterEnd(toDate))) return false;
+    return true;
+  });
+
+  function toHistoryExportGroups(sourceRows: MovementRow[]): ExportGroup[] {
+    const matching = sourceRows.filter((row) => {
+      const item = itemById.get(row.itemId);
+      if (clientFilter && item?.clientId !== clientFilter) return false;
+      if (itemFilter && row.itemId !== itemFilter) return false;
+      if (typeFilter && row.type !== typeFilter) return false;
+      if (fromDate && new Date(row.createdAt) < new Date(dateStart(fromDate))) return false;
+      if (toDate && new Date(row.createdAt) >= new Date(dateAfterEnd(toDate))) return false;
+      return true;
+    });
+    const grouped = new Map<string, ExportRow[]>();
+    for (const row of matching) {
+      const item = itemById.get(row.itemId);
+      const clientName = clientById.get(item?.clientId ?? "")?.name ?? "Client";
+      const groupRows = grouped.get(clientName) ?? [];
+      groupRows.push({
+        date: new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt)),
+        item: `${item?.name ?? "Item"}${item?.unit ? ` (${item.unit})` : ""}`,
+        type: row.type,
+        quantity: signedQty(row),
+        reference: row.reference ?? "",
+        destination: row.destination ?? "",
+        note: row.note ?? "",
+      });
+      grouped.set(clientName, groupRows);
+    }
+    return [...grouped.entries()].map(([name, groupRows]) => ({ name, rows: groupRows }));
+  }
+
+  async function loadFilteredHistoryForExport() {
+    let allRows: MovementRow[] = [];
+    if (data.online && data.workspaceId) {
+      for (let offset = 0; ; offset += 1000) {
+        let query = data.supabase.from("movements")
+          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+          .eq("workspace_id", data.workspaceId).order("created_at", { ascending: false })
+          .range(offset, offset + 999);
+        if (itemFilter) query = query.eq("item_id", itemFilter);
+        if (typeFilter) query = query.eq("type", typeFilter);
+        if (fromDate) query = query.gte("created_at", dateStart(fromDate));
+        if (toDate) query = query.lt("created_at", dateAfterEnd(toDate));
+        const result = await query;
+        if (result.error) throw result.error;
+        const batch: MovementRow[] = result.data.map((row) => ({
+          id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
+          type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
+          note: row.note, createdAt: row.created_at, deviceTime: row.device_time, syncStatus: "synced", includedInBase: true,
+        }));
+        allRows.push(...batch);
+        await inventoryDb.movements.bulkPut(batch as LocalMovement[]);
+        if (result.data.length < 1000) break;
+      }
+    } else {
+      allRows = [...data.movements];
+    }
+    const knownIds = new Set(allRows.map((row) => row.id));
+    allRows.push(...data.movements.filter((row) => row.syncStatus !== "synced" && !knownIds.has(row.id)));
+    return toHistoryExportGroups(allRows);
+  }
+
+  function resetFilters() {
+    setClientFilter(""); setItemFilter(""); setTypeFilter(""); setFromDate(""); setToDate(""); setPage(0);
+  }
+
+  function openCorrection(row: MovementRow) {
+    setCorrecting(row);
+    setAdjustQty(String(-signedQty(row)));
+    setReason("");
+    setCorrectError("");
+    setCorrectMessage("");
+  }
+
+  async function saveCorrection(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!correcting || !data.workspaceId || !data.userId) {
+      setCorrectError("Workspace details are not ready yet.");
+      return;
+    }
+    const parsedQty = Number(adjustQty);
+    if (!Number.isFinite(parsedQty) || parsedQty === 0) {
+      setCorrectError("Enter a non-zero adjustment quantity. Use a minus sign to remove stock.");
+      return;
+    }
+    if (!reason.trim()) {
+      setCorrectError("Enter a reason for this correction.");
+      return;
+    }
+    const deviceTime = new Date().toISOString();
+    const correction: LocalMovement = {
+      id: crypto.randomUUID(),
+      workspaceId: data.workspaceId,
+      itemId: correcting.itemId,
+      userId: data.userId,
+      type: "adjust",
+      qty: parsedQty,
+      reference: correcting.reference,
+      destination: null,
+      note: `Correction for ${correcting.id}: ${reason.trim()}`,
+      createdAt: deviceTime,
+      deviceTime,
+      syncStatus: "pending",
+      includedInBase: false,
+    };
+
+    setCorrectingBusy(true);
+    setCorrectError("");
+    try {
+      await inventoryDb.movements.add(correction);
+      setRows((current) => [correction, ...current]);
+      setCorrectMessage("Correction saved as a new adjustment. It will sync automatically.");
+      setCorrecting(null);
+      window.dispatchEvent(new Event("sj-inventory-updated"));
+      if (navigator.onLine) {
+        void syncPendingMovements(data.supabase, { workspaceId: data.workspaceId, userId: data.userId }, () => {})
+          .then(() => window.dispatchEvent(new Event("sj-inventory-updated")));
+      }
+    } catch {
+      setCorrectError("Could not save this adjustment on the device.");
+    } finally {
+      setCorrectingBusy(false);
+    }
+  }
+
+  return <>
+    <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between"><div><p className="text-sm font-medium text-primary">Movement log</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">History</h1><p className="mt-1.5 text-sm text-muted">Review stock activity. Corrections are recorded as new adjustments.</p><span className="mt-3 inline-flex w-fit items-center gap-2 rounded-full border border-border bg-white px-3 py-2 text-xs font-medium text-muted"><Clock3 size={15} /> Newest first</span></div><ExportButtons title="Movement history" subtitle={`Filtered movements${fromDate || toDate ? ` · ${fromDate || "earliest"} to ${toDate || "latest"}` : " · All dates"}`} filename={`history-${fromDate || "all"}-${toDate || "dates"}`} columns={historyExportColumns} groups={toHistoryExportGroups(visibleRows)} loadGroups={loadFilteredHistoryForExport} /></div>
+    {(data.error || historyError) && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{historyError || data.error}</p>}
+    {correctMessage && <p role="status" className="mt-5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-primary-dark">{correctMessage}</p>}
+    {queueCount > 0 && <p className="mt-4 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{queueCount} local movement{queueCount === 1 ? "" : "s"} waiting to sync</p>}
+
+    <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <div className="relative"><select aria-label="Filter by client" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setItemFilter(""); setPage(0); }} className="h-11 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary"><option value="">All clients</option>{data.clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div>
+        <div className="relative"><select aria-label="Filter by item" value={itemFilter} onChange={(event) => { setItemFilter(event.target.value); setPage(0); }} className="h-11 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary"><option value="">All items</option>{clientItems.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div>
+        <div className="relative"><select aria-label="Filter by movement type" value={typeFilter} onChange={(event) => { setTypeFilter(event.target.value); setPage(0); }} className="h-11 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary"><option value="">All types</option><option value="in">In</option><option value="out">Out</option><option value="adjust">Adjust</option></select><ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div>
+        <input aria-label="From date" type="date" value={fromDate} max={toDate || undefined} onChange={(event) => { setFromDate(event.target.value); setPage(0); }} className="h-11 rounded-xl border border-border px-3 text-sm text-foreground outline-none focus:border-primary" />
+        <input aria-label="To date" type="date" value={toDate} min={fromDate || undefined} onChange={(event) => { setToDate(event.target.value); setPage(0); }} className="h-11 rounded-xl border border-border px-3 text-sm text-foreground outline-none focus:border-primary" />
+      </div>
+      {(clientFilter || itemFilter || typeFilter || fromDate || toDate) && <button type="button" onClick={resetFilters} className="mt-3 inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2 text-xs font-medium text-primary hover:bg-surface"><X size={14} /> Clear filters</button>}
+    </section>
+
+    <section className="mt-5 overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
+      {visibleRows.length ? <div className="divide-y divide-border">{visibleRows.map((row) => {
+        const item = itemById.get(row.itemId);
+        const client = item ? clientById.get(item.clientId) : undefined;
+        const impact = signedQty(row);
+        return <article key={row.id} className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:gap-4 sm:px-5">
+          <span className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${row.type === "in" ? "bg-blue-50 text-primary" : row.type === "out" ? "bg-slate-100 text-slate-700" : "bg-indigo-50 text-indigo-700"}`}>{row.type === "in" ? <ArrowDownToLine size={19} /> : row.type === "out" ? <ArrowUpFromLine size={19} /> : <ArrowLeftRight size={19} />}</span>
+          <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><p className="truncate text-sm font-semibold text-foreground">{item?.name ?? "Item"}</p><span className={`rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase ${row.type === "in" ? "bg-blue-50 text-primary" : row.type === "out" ? "bg-slate-100 text-slate-700" : "bg-indigo-50 text-indigo-700"}`}>{row.type}</span>{row.syncStatus && row.syncStatus !== "synced" && <span className={`rounded-md px-2 py-0.5 text-[10px] font-medium ${row.syncStatus === "failed" ? "bg-red-50 text-error" : "bg-amber-50 text-amber-800"}`}>{row.syncStatus === "failed" ? "Sync failed" : "Pending sync"}</span>}</div><p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{row.reference ? ` · ${row.reference}` : ""}{row.destination ? ` · To ${row.destination}` : ""}</p>{row.type === "adjust" && row.note && <p className="mt-1 line-clamp-2 text-xs text-muted">Reason: {row.note}</p>}</div>
+          <div className="flex items-center justify-between gap-3 sm:justify-end"><div className="text-left sm:text-right"><p className={`text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)} <span className="text-xs font-medium text-muted">{item?.unit ?? ""}</span></p><p className="mt-1 text-[11px] text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt))}</p></div><button type="button" onClick={() => openCorrection(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></div>
+        </article>;
+      })}</div> : <div className="px-6 py-14 text-center"><Search size={26} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">No movements found</p><p className="mt-1 text-sm text-muted">Try changing or clearing your filters.</p></div>}
+      {fetching && <div className="flex items-center justify-center gap-2 border-t border-border px-5 py-4 text-xs text-muted"><LoaderCircle size={15} className="animate-spin" /> Loading history…</div>}
+      {!fetching && hasMore && <div className="border-t border-border p-4 text-center"><button type="button" onClick={() => setPage((current) => current + 1)} className="min-h-10 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface">Load older movements</button></div>}
+    </section>
+
+    {correcting && <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/40 p-0 sm:items-center sm:p-4" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !correctingBusy) setCorrecting(null); }}>
+      <section role="dialog" aria-modal="true" aria-labelledby="correction-title" className="w-full max-w-lg rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6">
+        <div className="flex items-start justify-between gap-4"><div><p className="text-sm font-medium text-primary">Append-only correction</p><h2 id="correction-title" className="mt-1 text-xl font-semibold tracking-tight text-foreground">Add an adjustment</h2><p className="mt-1 text-sm text-muted">The original movement stays in history. This adds a new stock movement.</p></div><button type="button" aria-label="Close correction" onClick={() => setCorrecting(null)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface"><X size={18} /></button></div>
+        <form onSubmit={saveCorrection} className="mt-5 space-y-4">
+          <div className="rounded-xl border border-border bg-surface px-4 py-3"><p className="text-sm font-semibold text-foreground">{itemById.get(correcting.itemId)?.name ?? "Item"}</p><p className="mt-1 text-xs text-muted">{clientById.get(itemById.get(correcting.itemId)?.clientId ?? "")?.name ?? "Client"} · Original movement: {correcting.type} {formatQuantity(correcting.qty)}</p></div>
+          <div><label htmlFor="adjustment-quantity" className="mb-2 block text-sm font-semibold text-foreground">Adjustment quantity</label><input id="adjustment-quantity" type="number" step="0.001" value={adjustQty} onChange={(event) => setAdjustQty(event.target.value)} placeholder="Use a minus sign to remove stock" className="h-12 w-full rounded-xl border border-border px-4 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" required /><p className="mt-1.5 text-xs text-muted">Positive adds stock; negative removes stock. The original movement’s reversal is prefilled.</p></div>
+          <div><label htmlFor="correction-reason" className="mb-2 block text-sm font-semibold text-foreground">Reason <span className="text-error">*</span></label><textarea id="correction-reason" value={reason} onChange={(event) => setReason(event.target.value)} rows={3} maxLength={500} placeholder="Explain why this adjustment is needed" className="w-full resize-y rounded-xl border border-border px-4 py-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" required /></div>
+          {correctError && <p role="alert" className="flex items-start gap-2 rounded-xl bg-red-50 px-4 py-3 text-sm text-error"><AlertCircle size={16} className="mt-0.5 shrink-0" />{correctError}</p>}
+          <div className="flex gap-3 pt-1"><button type="button" disabled={correctingBusy} onClick={() => setCorrecting(null)} className="min-h-12 flex-1 rounded-xl border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-surface">Cancel</button><button type="submit" disabled={correctingBusy || !reason.trim() || !adjustQty} className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:bg-slate-300">{correctingBusy && <LoaderCircle size={17} className="animate-spin" />} Save adjustment</button></div>
+        </form>
+      </section>
+    </div>}
+  </>;
+}
