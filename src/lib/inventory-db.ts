@@ -17,6 +17,21 @@ export interface CachedItem {
   onHand: number;
 }
 
+export interface CachedRider {
+  id: string;
+  workspaceId: string;
+  name: string;
+  active: boolean;
+}
+
+export interface CachedRun {
+  id: string;
+  workspaceId: string;
+  riderId: string;
+  reference: string | null;
+  createdAt: string;
+}
+
 export type SyncStatus = "pending" | "syncing" | "failed" | "synced";
 
 export interface LocalMovement {
@@ -24,7 +39,11 @@ export interface LocalMovement {
   workspaceId: string;
   itemId: string;
   userId: string;
-  type: "in" | "out" | "adjust";
+  type: "in" | "out" | "return" | "adjust";
+  riderId?: string | null;
+  runId?: string | null;
+  amountNaira?: number | null;
+  sourceMovementId?: string | null;
   qty: number;
   reference: string | null;
   destination: string | null;
@@ -44,6 +63,8 @@ interface CachedSetting {
 class InventoryDatabase extends Dexie {
   clients!: Table<CachedClient, string>;
   items!: Table<CachedItem, string>;
+  riders!: Table<CachedRider, string>;
+  runs!: Table<CachedRun, string>;
   movements!: Table<LocalMovement, string>;
   settings!: Table<CachedSetting, string>;
 
@@ -53,6 +74,21 @@ class InventoryDatabase extends Dexie {
       clients: "id, workspaceId",
       items: "id, workspaceId, clientId",
       movements: "id, workspaceId, itemId, syncStatus, createdAt",
+      settings: "key",
+    });
+    this.version(2).stores({
+      clients: "id, workspaceId",
+      items: "id, workspaceId, clientId",
+      riders: "id, workspaceId, active",
+      movements: "id, workspaceId, itemId, riderId, runId, syncStatus, createdAt",
+      settings: "key",
+    });
+    this.version(3).stores({
+      clients: "id, workspaceId",
+      items: "id, workspaceId, clientId",
+      riders: "id, workspaceId, active",
+      runs: "id, workspaceId, riderId, createdAt",
+      movements: "id, workspaceId, itemId, riderId, runId, syncStatus, createdAt",
       settings: "key",
     });
   }

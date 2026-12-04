@@ -8,5 +8,5 @@ const RecordForm = dynamic(() => import("@/components/record-form").then((module
 });
 
 export function RecordPage() {
-  return <RecordForm />;
+  return <RecordForm fixedType="in" />;
 }

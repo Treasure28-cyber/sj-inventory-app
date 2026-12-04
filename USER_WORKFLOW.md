@@ -1,0 +1,220 @@
+# SJ Inventory: User Guide and Workflow
+
+This guide explains how to sign in, set up a client’s products, record stock changes, and understand what each page is for. It describes the application as it currently works.
+
+## What SJ Inventory is for
+
+SJ Inventory helps a logistics workspace keep a record of goods held for each client business. The team records stock received and stock sent out. The application calculates what remains from those records, highlights products that have reached their low-stock alert, and provides a history and daily report.
+
+The basic flow is:
+
+```mermaid
+flowchart LR
+    A[Sign in] --> B[Add or choose a client]
+    B --> C[Add or choose a product]
+    C --> D[Record Stock In or Stock Out]
+    D --> E[Stock balance updates]
+    E --> F[Home: today's activity and low stock]
+    E --> G[History: individual movements and corrections]
+    E --> H[Reports: daily opening, in, out, and closing]
+```
+
+## Important terms
+
+| Term                | Meaning in the app                                                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| **Workspace**       | The SJ Inventory account area that holds its client businesses, products, and movements.                                                 |
+| **Client**          | A business whose goods the workspace tracks.                                                                                             |
+| **Product / item**  | A type of goods tracked for one client, such as “Rice 50 kg Bag.” The same product name for two clients is tracked separately.           |
+| **Unit**            | The label used for a product’s quantity, such as bags, cartons, or pieces. It describes the quantity; it is not a second quantity field. |
+| **Movement**        | A dated record that stock came in, went out, or was corrected.                                                                           |
+| **On hand**         | The current calculated quantity remaining for one product and client.                                                                    |
+| **Low-stock alert** | The quantity at or below which the item is shown as low stock.                                                                           |
+| **Reference**       | Optional paperwork or transaction identifier, such as a waybill number.                                                                  |
+| **Destination**     | Optional location or recipient for a Stock Out movement.                                                                                 |
+| **Pending sync**    | A movement saved in this browser on this device that has not yet been confirmed in Supabase.                                             |
+
+## Before the user signs in
+
+There is no public sign-up form in the app. A workspace owner or project administrator creates the user’s login and adds the account to the workspace. After that, the user signs in with the email address and password they were given.
+
+The first owner account is created during the one-time project setup. Additional staff accounts are provisioned by the workspace owner through the project’s Supabase administration workflow; there is not currently a member-management screen inside SJ Inventory.
+
+The application login is separate from a Vercel account. Users should open the public SJ Inventory deployment URL and sign in with their SJ Inventory email and password. If a user is asked to log in to Vercel, they have reached a Vercel-protected deployment or preview link rather than the normal public app sign-in page. The owner should share the production app URL and check deployment protection settings.
+
+## Signing in
+
+1. Open the SJ Inventory app link.
+2. Enter the email address associated with the workspace account.
+3. Enter the account password. Use the eye button to show or hide it while typing.
+4. Select **Sign in**.
+
+If sign-in fails, check the spelling of the email and password, confirm the account was created, and ask the workspace owner to check access. The app currently has no self-service sign-up or password-reset flow.
+
+The first sign-in and first data load need an internet connection. Once signed in, the app can save movements offline as described below.
+
+## Getting around
+
+### On a computer
+
+The left sidebar links to **Home**, **Record**, **Stock**, **History**, and **Reports**. **Account settings** is at the bottom of the sidebar.
+
+### On a phone
+
+The bottom navigation provides **Home**, **Stock**, a prominent central **Dispatch** button, **History**, and **Reports**. Tap the account avatar at the top to open Settings. Receive Goods is opened from Home or Stock and does not add another navigation item.
+
+The central Record button is emphasized because recording a receipt or dispatch is the main day-to-day task.
+
+## First-time inventory setup
+
+Use the **Dispatch** page to add the client and product catalogue.
+
+1. Open **Dispatch**.
+2. Under **Client**, choose an existing client or select **Add client**.
+3. Enter the business name. Contact is optional; when entered, it must contain digits only and can be up to 11 digits.
+4. Select **Save client**. The client must be saved before adding products.
+5. Under **Item**, select **Add product**.
+6. Enter the product name. SKU is optional. Enter the unit label and the low-stock alert quantity.
+7. Save the product. It is now available for that client and begins with **0 on hand**.
+8. To enter goods already physically in storage, open **Receive goods**, choose the new product, and record its starting quantity.
+
+Adding a product defines _what_ will be tracked. It does not set a starting stock quantity. The starting quantity is a Stock In movement so the app has a dated record of how that stock entered the system.
+
+The low-stock alert is a whole number. New products start with an alert of 5 unless changed during setup. A workspace member can change an item’s alert later from the Stock page.
+
+Adding or editing the client and product catalogue requires an internet connection.
+
+## Page-by-page guide
+
+### Home: what needs attention today
+
+Home is the daily overview. It shows:
+
+- **Today in**: the total quantity received today.
+- **Today out**: the total quantity sent out today.
+- **Total on hand**: the sum of the quantities recorded across the inventory items.
+- **Low stock**: products whose on-hand quantity is at or below their low-stock alert.
+- **Recent movements**: the latest recorded activity, with a link to the full History page.
+
+Select **View stock** to investigate a low-stock item or **View history** to review more activity. If there are no products, choose **Set up inventory** to go to Record.
+
+The Home total adds quantity numbers across products. Because products can use different units (for example, bags and cartons), use the Stock page to interpret each product’s actual quantity and unit.
+
+### Dispatch: record rider dispatches and returns
+
+Dispatch records goods going out to a rider or coming back from a rider. Each dispatch and return is linked to the rider who handled it. Out entries support multiple product lines, a manually entered amount per line, and a destination. Returns are selected from the chosen rider’s outstanding dispatch lines, and cannot exceed what remains with that rider. A return is recorded as its own movement, not as new stock received.
+
+### Receive goods: record client stock received
+
+Open **Receive goods** from the Home shortcut or the top of Stock. Choose a client and one of that client’s products, enter the quantity received, date, and optional waybill reference, then save. This records Stock In: goods brought by the client into the warehouse.
+
+Then:
+
+1. Choose the client business.
+2. Search for and select that client’s product. If it does not exist, add it here after choosing the client.
+3. Enter the quantity. Quantities are whole numbers greater than zero; use the minus and plus buttons to decrease or increase by one.
+4. Choose the date the movement occurred. It defaults to today and can be changed for earlier or late entries.
+5. Optionally enter a reference, such as a waybill number.
+6. For Stock Out, optionally enter the destination, such as a depot, shop, or recipient.
+7. Select **Save movement**.
+
+Before saving an Out, the form shows the current on-hand quantity and prevents an entry larger than the available stock. The confirmation message states the quantity received or sent and the resulting on-hand quantity. If the result reaches the low-stock alert, the confirmation also says so.
+
+The selected product remains available for the next entry, which is useful when logging several movements for the same client.
+
+### Stock: see what remains
+
+Stock is the current inventory list. It groups the essential information for each product: product name, client, on-hand quantity with its unit, and status.
+
+- **In stock** means the current quantity is above the low-stock alert.
+- **Low** means the current quantity is at or below the alert.
+
+Search by product name, SKU, or client. Filter the list by client. On a phone, products are shown as compact cards; on a larger screen, the list uses a table.
+
+Use **Alert at** beside an item to change the whole-number quantity that should trigger its low-stock status. The alert does not change the stock quantity. To change stock, record a movement instead.
+
+If Stock is empty, go to Record and add a client and product. Remember to record the product’s opening stock with Stock In if goods are already on hand.
+
+### History: inspect individual movements
+
+History is the movement log, ordered newest first. Each entry identifies the product, client, movement type, quantity change, and time. Where provided, it also shows the reference and destination.
+
+Use the filters to narrow the list by:
+
+- All movements, Stock In, or Stock Out.
+- Client.
+- Date range.
+- Product or adjustments under **More filters**.
+
+Select **Clear filters** to return to the full list. Use **Load older movements** to fetch more entries when available. The **CSV**, **Excel**, and **PDF** buttons export the filtered history.
+
+#### Correcting a movement
+
+Movements are kept as an audit trail. They are not edited or deleted in place. If an entry is wrong, select **Correct** on that row, enter the signed adjustment quantity and a reason, then save. A positive adjustment adds stock; a negative adjustment removes stock. The correction appears as a new adjustment, while the original entry remains in History.
+
+### Reports: understand a day’s stock changes
+
+Reports provides a daily closing summary. Choose a date and, if useful, a client. The report groups products by client and shows:
+
+- **Opening**: stock at the start of that date, before the day’s movements.
+- **In**: quantity received during that date.
+- **Out**: quantity sent out during that date.
+- **Closing**: stock remaining at the end of the date.
+
+In simple cases, closing is opening plus received minus sent out. Adjustments are also included in the calculated closing quantity; open History to see the adjustment entry and its reason.
+
+Each client section includes totals. The report can be exported as **CSV**, **Excel**, or **PDF**. Reports are useful for reviewing a selected day; use Stock when you need the current on-hand quantity.
+
+If no rows appear, check the selected date and client. The daily report only has rows for products with recorded activity on that date. Record a movement for that date if the activity is missing.
+
+### Settings: see the account and sign out
+
+Settings shows the signed-in account’s display name, email address, workspace, and role. The **Riders** section lets a connected user add, rename, and remove riders. A rider with movement or run history is deactivated so old records keep their rider; a rider with no history can be permanently removed. Deactivated riders can be reactivated. The **Sign out** button ends the session on this device and returns to the login page. Other devices remain signed in.
+
+Settings does not edit profile details, invite staff, change passwords, or show sync controls. Ask the workspace owner for account or access changes.
+
+## How stock quantity is calculated
+
+For each product and client:
+
+```text
+On hand = Stock In - Stock Out + Returns + signed adjustments
+```
+
+Example: 7 on hand, 2 sent out to a rider, then 1 returned gives 6 on hand. A separate example is 39 on hand plus 50 received, then 50 dispatched, leaving 39. If the item’s low-stock alert is 5, it is flagged **Low** when on hand is 5 or less.
+
+The **unit** is the label attached to that product’s count. Keep the unit consistent for a product: do not record the same item partly in cartons and partly in individual pieces unless the conversion is handled outside the app.
+
+## Saving, syncing, and offline use
+
+The app saves a movement in the current browser on the device first, then syncs it to the workspace when the internet is available. On the Record page, the status indicates whether changes are synced, waiting, or have a sync issue.
+
+Once synced, workspace members can see the shared data when they sign in on another device. Movements that are still pending exist only in the browser where they were entered.
+
+- **Online:** the movement is saved locally and sync begins automatically.
+- **Offline:** the movement stays in that browser’s local queue and should sync after reconnecting.
+- **Pending or failed:** keep the browser’s site data on that device until the movement syncs. Clearing browser storage or switching devices before syncing can remove a movement that has not reached the workspace yet.
+
+If the Record page shows a sync failure after you reconnect, check the connection and available stock, then select **Retry sync**. The app also retries automatically.
+
+Client and product setup require a connection. The first visit and sign-in also require a connection.
+
+## Quick daily routine
+
+1. Open Home and check the low-stock list.
+2. Choose **Receive goods** to record goods brought in by clients.
+3. Choose **Dispatch** and record each rider’s outgoing goods or returns.
+4. Open Stock to confirm the current balances and statuses.
+5. Use History to find a specific movement or correct a mistake with a reason.
+6. Use Reports to review or export a day’s opening, in, out, returned, and closing quantities.
+
+## What the app does not currently do
+
+- Let a visitor create an account or reset their own password.
+- Let an owner invite or manage users inside the app.
+- Set the opening quantity as part of product creation; use a Stock In movement for that.
+- Convert between units automatically.
+- Change or delete a saved movement; use a reasoned adjustment instead.
+- Offer a self-service profile editor or account security controls in Settings.
+
+For access, workspace membership, deployment, or account changes, contact the workspace owner or project administrator.

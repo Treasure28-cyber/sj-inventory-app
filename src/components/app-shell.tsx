@@ -1,11 +1,12 @@
 import Link from "next/link";
-import { RecordPage } from "@/components/record-page";
+import { DispatchPage } from "@/components/dispatch-page";
+import { ReceivePage } from "@/components/receive-page";
 import { WorkspacePage } from "@/components/workspace-page";
 import { ArrowLeftRight, Boxes, ClipboardList, LayoutDashboard, Package, Plus, Settings, Truck } from "lucide-react";
 
 const navigation = [
   { label: "Home", href: "/", icon: LayoutDashboard },
-  { label: "Record", href: "/record", icon: ArrowLeftRight },
+  { label: "Dispatch", href: "/record", icon: ArrowLeftRight },
   { label: "Stock", href: "/stock", icon: Boxes },
   { label: "History", href: "/history", icon: ClipboardList },
   { label: "Reports", href: "/reports", icon: Package },
@@ -43,15 +44,15 @@ export function AppShell({ section = "Home" }: { section?: string }) {
         <Link href="/settings" aria-label="Account settings" className="ml-auto flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">SJ</Link>
       </header>
       <main className="mx-auto w-full max-w-[1440px] px-4 pb-28 pt-7 sm:px-7 sm:pt-9 lg:px-10 lg:pb-12">
-        {section === "Home" ? <WorkspacePage section="Home" /> : section === "Record" ? <RecordPage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}
+        {section === "Home" ? <WorkspacePage section="Home" /> : section === "Dispatch" ? <DispatchPage /> : section === "Receive" ? <ReceivePage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}
       </main>
     </div>
     <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-white px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1 lg:hidden">
       <div className="relative grid h-[68px] grid-cols-5 items-end">
         <NavLinks section={section} mobile labels={["Home", "Stock"]} />
-        <Link href="/record" aria-label="Record a stock movement" aria-current={section === "Record" ? "page" : undefined} className="relative z-10 -translate-y-2 flex flex-col items-center gap-1 text-[11px] font-semibold text-primary">
+        <Link href="/record" aria-label="Open Dispatch" aria-current={section === "Dispatch" ? "page" : undefined} className="relative z-10 -translate-y-2 flex flex-col items-center gap-1 text-[11px] font-semibold text-primary">
           <span className="flex size-14 items-center justify-center rounded-full bg-primary text-white shadow-[0_5px_14px_rgba(37,99,235,0.35)]"><Plus size={26} strokeWidth={2.5} /></span>
-          <span>Record</span>
+          <span>Dispatch</span>
         </Link>
         <NavLinks section={section} mobile labels={["History", "Reports"]} />
       </div>

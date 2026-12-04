@@ -11,8 +11,14 @@ describe("calculateStock", () => {
 
   it("returns zero for no movements", () => expect(calculateStock([])).toBe(0));
 
+  it("counts a rider return separately from stock received", () => {
+    expect(calculateStock([{ type: "in", qty: 7 }, { type: "out", qty: 2 }, { type: "return", qty: 1 }])).toBe(6);
+    expect(calculateStock([{ type: "in", qty: 39 }, { type: "in", qty: 50 }, { type: "out", qty: 50 }])).toBe(39);
+  });
+
   it.each([
     { type: "in", qty: 0 }, { type: "out", qty: -2 }, { type: "adjust", qty: 0 },
+    { type: "return", qty: 0 },
   ] as const)("rejects invalid movement $type/$qty", (movement) => {
     expect(() => calculateStock([movement])).toThrow(RangeError);
   });
@@ -27,8 +33,8 @@ describe("calculateDailyClosing", () => {
       { type: "in", qty: 10, createdAt: "2026-12-03T09:00:00Z" },
     ]);
     expect(rows).toEqual([
-      { date: "2026-12-02", opening: 0, in: 50, out: 7, adjust: -2, closing: 41 },
-      { date: "2026-12-03", opening: 41, in: 10, out: 0, adjust: 0, closing: 51 },
+      { date: "2026-12-02", opening: 0, in: 50, out: 7, returned: 0, adjust: -2, closing: 41 },
+      { date: "2026-12-03", opening: 41, in: 10, out: 0, returned: 0, adjust: 0, closing: 51 },
     ]);
   });
 

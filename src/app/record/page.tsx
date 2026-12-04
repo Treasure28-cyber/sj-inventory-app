@@ -1,5 +1,5 @@
 import { AppShell } from "@/components/app-shell";
 
 export default function RecordPage() {
-  return <AppShell section="Record" />;
+  return <AppShell section="Dispatch" />;
 }

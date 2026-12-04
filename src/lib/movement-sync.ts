@@ -26,6 +26,16 @@ export async function syncPendingMovements(
   for (const movement of queued) {
     await inventoryDb.movements.update(movement.id, { syncStatus: "syncing", syncError: undefined });
     try {
+      if (movement.runId && movement.type === "out") {
+        const { error: runError } = await supabase.from("dispatch_runs").upsert({
+          id: movement.runId,
+          workspace_id: movement.workspaceId,
+          rider_id: movement.riderId,
+          reference: movement.reference,
+          created_at: movement.createdAt,
+        }, { onConflict: "id", ignoreDuplicates: true });
+        if (runError) throw runError;
+      }
       const { data, error } = await supabase
         .from("movements")
         .upsert({
@@ -35,6 +45,10 @@ export async function syncPendingMovements(
           user_id: movement.userId,
           type: movement.type,
           qty: movement.qty,
+          rider_id: movement.riderId ?? null,
+          run_id: movement.runId ?? null,
+          amount_naira: movement.amountNaira ?? null,
+          source_movement_id: movement.sourceMovementId ?? null,
           reference: movement.reference,
           destination: movement.destination,
           note: movement.note,
@@ -44,6 +58,15 @@ export async function syncPendingMovements(
         .select("id");
 
       if (error) throw error;
+
+      if (movement.runId && movement.type === "out") {
+        const { error: lineError } = await supabase.from("dispatch_run_lines").upsert({
+          workspace_id: movement.workspaceId,
+          run_id: movement.runId,
+          movement_id: movement.id,
+        }, { onConflict: "workspace_id,movement_id", ignoreDuplicates: true });
+        if (lineError) throw lineError;
+      }
 
       if (data?.length) {
         await inventoryDb.transaction("rw", inventoryDb.movements, inventoryDb.items, async () => {
