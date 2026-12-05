@@ -15,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
-import { inventoryDb, type CachedClient, type CachedItem, type LocalMovement } from "@/lib/inventory-db";
+import { inventoryDb, type CachedClient, type CachedItem, type CachedRider, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements } from "@/lib/movement-sync";
 import { ActionFeedback } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
@@ -77,10 +77,29 @@ function formatQuantity(quantity: number) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: Number.isInteger(quantity) ? 0 : 3 }).format(quantity);
 }
 
+function movementEntryTime(movement: Pick<MovementRow, "deviceTime" | "createdAt">) {
+  return movement.deviceTime || movement.createdAt;
+}
+
+function correctionTargetId(note: string | null) {
+  return note?.match(/\n\[correction:([^\]]+)\]$/)?.[1]
+    ?? note?.match(/^Correction for ([^:]+):/)?.[1]
+    ?? null;
+}
+
+function visibleMovementNote(note: string | null) {
+  return note?.replace(/\n\[correction:[^\]]+\]$/, "") ?? "";
+}
+
+function compareMovementEntryTime(a: MovementRow, b: MovementRow) {
+  return Date.parse(movementEntryTime(b)) - Date.parse(movementEntryTime(a)) || Date.parse(b.createdAt) - Date.parse(a.createdAt);
+}
+
 function useInventorySnapshot() {
   const supabase = useMemo(() => createClient(), []);
   const [clients, setClients] = useState<CachedClient[]>([]);
   const [items, setItems] = useState<CachedItem[]>([]);
+  const [riders, setRiders] = useState<CachedRider[]>([]);
   const [movements, setMovements] = useState<MovementRow[]>([]);
   const [workspaceId, setWorkspaceId] = useState("");
   const [userId, setUserId] = useState("");
@@ -97,15 +116,17 @@ function useInventorySnapshot() {
     ]);
     const targetWorkspace = workspaceOverride || storedWorkspace?.value || "";
     if (!targetWorkspace) return;
-    const [cachedClients, cachedItems, cachedMovements] = await Promise.all([
+    const [cachedClients, cachedItems, cachedRiders, cachedMovements] = await Promise.all([
       inventoryDb.clients.where("workspaceId").equals(targetWorkspace).toArray(),
       inventoryDb.items.where("workspaceId").equals(targetWorkspace).toArray(),
+      inventoryDb.riders.where("workspaceId").equals(targetWorkspace).toArray(),
       inventoryDb.movements.where("workspaceId").equals(targetWorkspace).toArray(),
     ]);
     setWorkspaceId(targetWorkspace);
     if (storedUser?.value) setUserId(storedUser.value);
     setClients(cachedClients.sort((a, b) => a.name.localeCompare(b.name)));
     setItems(cachedItems.sort((a, b) => a.name.localeCompare(b.name)));
+    setRiders(cachedRiders);
     setMovements(cachedMovements);
   }, []);
 
@@ -158,7 +179,7 @@ function useInventorySnapshot() {
       reorderLevel: Number(row.reorder_level),
       onHand: levels.get(row.id) ?? 0,
     }));
-    const nextRiders = riderResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name, active: row.active }));
+    const nextRiders: CachedRider[] = riderResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name, active: row.active }));
 
     await inventoryDb.transaction("rw", inventoryDb.clients, inventoryDb.items, inventoryDb.riders, inventoryDb.movements, inventoryDb.settings, async () => {
       await inventoryDb.clients.where("workspaceId").equals(currentWorkspace).delete();
@@ -180,6 +201,7 @@ function useInventorySnapshot() {
     });
 
     await refreshLocal(currentWorkspace);
+    setRiders(nextRiders);
     setUserId(session.user.id);
     setOnline(true);
     setError(queueSyncResult.failed ? "Couldn't upload, tap to try again." : "");
@@ -246,7 +268,7 @@ function useInventorySnapshot() {
     return items.map((item) => ({ ...item, onHand: item.onHand + (localDelta.get(item.id) ?? 0) }));
   }, [items, movements]);
 
-  return { supabase, clients, items: visibleItems, movements, workspaceId, userId, online, loading, error, errorDetail, dismissError, refreshLocal, refreshOnline };
+  return { supabase, clients, items: visibleItems, riders, movements, workspaceId, userId, online, loading, error, errorDetail, dismissError, refreshLocal, refreshOnline };
 }
 
 export function WorkspaceViews({ section }: { section: Section }) {
@@ -265,18 +287,6 @@ export function WorkspaceViews({ section }: { section: Section }) {
 
 type InventoryData = ReturnType<typeof useInventorySnapshot>;
 
-function StatCard({ label, value, detail, icon: Icon, tone = "blue" }: {
-  label: string;
-  value: string;
-  detail: string;
-  icon: typeof Boxes;
-  tone?: "blue" | "slate";
-}) {
-  return <section className="rounded-2xl border border-border bg-white p-5 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-6">
-    <div className="flex items-start justify-between gap-3"><div><p className="text-sm font-medium text-muted">{label}</p><p className="mt-3 text-3xl font-semibold tracking-tight text-foreground">{value}</p><p className="mt-2 text-xs text-muted">{detail}</p></div><span className={`rounded-xl p-3 ${tone === "blue" ? "bg-surface text-primary" : "bg-slate-100 text-slate-700"}`}><Icon size={21} /></span></div>
-  </section>;
-}
-
 function HomeDashboard({ data }: { data: InventoryData }) {
   const [todayRows, setTodayRows] = useState<MovementRow[]>([]);
   const [recentRows, setRecentRows] = useState<MovementRow[]>([]);
@@ -286,16 +296,18 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(today);
   const byItem = new Map(data.items.map((item) => [item.id, item]));
   const byClient = new Map(data.clients.map((client) => [client.id, client]));
+  const byRider = new Map(data.riders.map((rider) => [rider.id, rider]));
   const localToday = data.movements.filter((row) => (!data.online || !row.includedInBase) && new Date(row.createdAt).toDateString() === today.toDateString());
   const combinedToday = [...todayRows, ...localToday.filter((row) => !todayRows.some((serverRow) => serverRow.id === row.id))];
   const received = combinedToday.filter((row) => row.type === "in").reduce((sum, row) => sum + row.qty, 0);
   const dispatched = combinedToday.filter((row) => row.type === "out").reduce((sum, row) => sum + row.qty, 0);
   const returnedToday = combinedToday.filter((row) => row.type === "return").reduce((sum, row) => sum + row.qty, 0);
   const totalsByUnit = [...data.items.reduce((totals, item) => totals.set(item.unit, (totals.get(item.unit) ?? 0) + item.onHand), new Map<string, number>())];
+  const stillWithRiders = data.movements.reduce((sum, movement) => sum + (movement.type === "out" ? movement.qty : movement.type === "return" ? -movement.qty : 0), 0);
   const lowStock = data.items.filter((item) => item.onHand <= item.reorderLevel).sort((a, b) => a.onHand - b.onHand);
   const shownRecent = [...recentRows, ...data.movements.filter((row) => !data.online || row.syncStatus !== "synced")]
     .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5);
+    .sort(compareMovementEntryTime).slice(0, 5);
 
   useEffect(() => {
     if (!data.workspaceId || !data.online) return;
@@ -309,10 +321,10 @@ function HomeDashboard({ data }: { data: InventoryData }) {
         const loadToday = async () => {
           const collected: Record<string, unknown>[] = [];
           for (let offset = 0; ; offset += 1000) {
-            const result = await data.supabase.from("movements")
-              .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
-              .eq("workspace_id", data.workspaceId).gte("created_at", todayStart.toISOString()).lt("created_at", tomorrow.toISOString())
-              .order("created_at", { ascending: false }).range(offset, offset + 999);
+            const result = await data.supabase.from("movement_entry_times")
+              .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
+              .eq("workspace_id", data.workspaceId).gte("entry_time", todayStart.toISOString()).lt("entry_time", tomorrow.toISOString())
+              .order("entry_time", { ascending: false }).range(offset, offset + 999);
             if (result.error) throw result.error;
             collected.push(...result.data);
             if (result.data.length < 1000) break;
@@ -321,8 +333,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
         };
         const [dayRows, recentResult] = await Promise.all([
           loadToday(),
-          data.supabase.from("movements").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
-            .eq("workspace_id", data.workspaceId).order("created_at", { ascending: false }).limit(5),
+          data.supabase.from("movement_entry_times").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
+            .eq("workspace_id", data.workspaceId).order("entry_time", { ascending: false }).limit(5),
         ]);
         if (recentResult.error) throw recentResult.error;
         const toRow = (row: Record<string, unknown>): MovementRow => ({
@@ -330,7 +342,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference as string | null,
           destination: row.destination as string | null, note: row.note as string | null, createdAt: String(row.created_at),
           riderId: row.rider_id as string | null,
-          deviceTime: row.device_time as string | null, syncStatus: "synced", includedInBase: true,
+          deviceTime: (row.entry_time ?? row.device_time) as string | null, syncStatus: "synced", includedInBase: true,
         });
         if (alive) {
           setTodayRows(dayRows.map((row) => toRow(row)));
@@ -349,11 +361,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
     <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
     <section className="mt-5 grid gap-3 sm:grid-cols-2"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800">Dispatch goods</Link><Link href="/receive" className="flex min-h-14 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Receive goods</Link></section>
     {(data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel={data.error || metricError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : () => window.dispatchEvent(new Event("sj-inventory-updated"))} /></div>}
-    <div className="mt-7 grid gap-4 sm:grid-cols-3">
-      <StatCard label="Total on hand" value={totalsByUnit.map(([unit, total]) => `${formatQuantity(total)} ${unit}`).join(" · ") || "0"} detail={`${data.clients.length} ${data.clients.length === 1 ? "client" : "clients"}`} icon={Boxes} />
-      <StatCard label="Today received" value={formatQuantity(received)} detail="Units received today" icon={ArrowDownToLine} />
-      <StatCard label="Today sent out / returned" value={`${formatQuantity(dispatched)} / ${formatQuantity(returnedToday)}`} detail="Today, in movement quantities" icon={ArrowUpFromLine} tone="slate" />
-    </div>
+    <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Still with riders</p><p>{formatQuantity(stillWithRiders)}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
 
     <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.9fr)]">
       <section className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
@@ -370,7 +378,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           const item = byItem.get(movement.itemId);
           const client = item ? byClient.get(item.clientId) : undefined;
           const impact = signedQty(movement);
-          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{item?.name ?? "Item"} · {movementLabel(movement.type)} · {item?.unit ?? ""} · {movement.riderId ? "Rider" : ""} · {new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(movement.deviceTime ?? movement.createdAt))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
+          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{item?.name ?? "Item"} · {movementLabel(movement.type)} · {item?.unit ?? ""} · {movement.riderId ? `Rider ${byRider.get(movement.riderId)?.name ?? "unknown"}` : ""} · {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(movement)))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
         })}</ul> : <div className="px-6 py-9 text-center"><p className="text-sm text-muted">No movements recorded yet.</p><Link href="/record" className="mt-3 inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Record your first movement</Link></div>}
       </section>
     </div>
@@ -639,11 +647,12 @@ function StockBrowser({ data }: { data: InventoryData }) {
           <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-500"><tr>
             <th scope="col" className="px-5 py-4">Item</th><th scope="col" className="px-5 py-4">Client</th><th scope="col" className="px-5 py-4">On hand</th><th scope="col" className="px-5 py-4">Status</th>
           </tr></thead>
-          <tbody className="divide-y divide-border">{filtered.map((item) => {
+          <tbody className="divide-y divide-border">{filtered.map((item, index) => {
             const client = clientById.get(item.clientId);
             const isLow = item.onHand <= item.reorderLevel;
             const editing = editingItemId === item.id;
             return <Fragment key={item.id}>
+              {!clientFilter && (index === 0 || filtered[index - 1].clientId !== item.clientId) && <tr className="bg-slate-50"><td colSpan={4} className="px-5 py-3 text-sm font-semibold text-primary-dark">{client?.name ?? "Client"}</td></tr>}
               <tr>
                 <td className="px-5 py-4"><p className="font-semibold text-foreground">{item.name}</p>{item.sku && <p className="mt-1 text-xs text-muted">SKU {item.sku}</p>}</td>
                 <td className="px-5 py-4 text-sm text-muted">{client?.name ?? "Client"}</td>
@@ -658,18 +667,18 @@ function StockBrowser({ data }: { data: InventoryData }) {
           })}</tbody>
         </table>
       </div>
-      <ul className="divide-y divide-border md:hidden">{filtered.map((item) => {
+      <ul className="divide-y divide-border md:hidden">{filtered.map((item, index) => {
         const client = clientById.get(item.clientId);
         const isLow = item.onHand <= item.reorderLevel;
         const editing = editingItemId === item.id;
-        return <li key={item.id} className="px-4 py-4">
+        return <Fragment key={item.id}>{!clientFilter && (index === 0 || filtered[index - 1].clientId !== item.clientId) && <li className="bg-slate-50 px-4 py-3 text-sm font-semibold text-primary-dark">{client?.name ?? "Client"}</li>}<li className="px-4 py-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item.name}</p><p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{item.sku ? ` · ${item.sku}` : ""}</p></div>
             <span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${isLow ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}`}>{isLow ? "Low" : "In stock"}</span>
           </div>
           <div className="mt-3 flex items-center justify-between gap-3"><p className="text-base font-semibold text-foreground">{formatQuantity(item.onHand)} <span className="text-xs font-medium text-muted">{item.unit}</span></p><button type="button" onClick={() => toggleItemEditor(item)} className="min-h-9 rounded-lg px-3 text-xs font-semibold text-primary hover:bg-surface">{editing ? "Cancel" : "Edit item"}</button></div>
           {editing && <div className="mt-3">{renderItemEditor(item)}</div>}
-        </li>;
+        </li></Fragment>;
       })}</ul>
     </section>}
     {!data.loading && !filtered.length && <div className="mt-4 rounded-2xl border border-border bg-white px-6 py-12 text-center"><Boxes size={27} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{data.items.length ? "No products found" : "Your inventory is ready to set up"}</p><p className="mt-1 text-sm text-muted">{data.items.length ? "Try another search or client." : "Add a client business and its first products to start tracking stock."}</p>{!data.items.length && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link>}</div>}
@@ -703,11 +712,16 @@ function MovementHistory({ data }: { data: InventoryData }) {
   const [queueCount, setQueueCount] = useState(0);
   const itemById = new Map(data.items.map((item) => [item.id, item]));
   const clientById = new Map(data.clients.map((client) => [client.id, client]));
+  const riderById = new Map(data.riders.map((rider) => [rider.id, rider]));
+  const correctedMovementIds = new Set(rows.filter((row) => row.type === "adjust")
+    .map((row) => correctionTargetId(row.note)).filter((id): id is string => Boolean(id)));
+  const wasCorrected = (row: MovementRow) => correctedMovementIds.has(row.id);
   const clientItems = data.items.filter((item) => !clientFilter || item.clientId === clientFilter);
   const historyExportColumns: ExportColumn[] = [
     { key: "date", header: "Date", width: 16 },
     { key: "item", header: "Item", width: 22 },
     { key: "type", header: "Type", width: 9 },
+    { key: "rider", header: "Rider", width: 16 },
     { key: "quantity", header: "Quantity", width: 13 },
     { key: "reference", header: "Reference", width: 12 },
     { key: "destination", header: "Destination", width: 12 },
@@ -725,10 +739,10 @@ function MovementHistory({ data }: { data: InventoryData }) {
         let fetched: MovementRow[] = [];
         let nextHasMore = false;
         if (data.online && data.workspaceId) {
-          let query = data.supabase.from("movements")
-            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
+          let query = data.supabase.from("movement_entry_times")
+            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
             .eq("workspace_id", data.workspaceId)
-            .order("created_at", { ascending: false })
+            .order("entry_time", { ascending: false })
             .range(page * 100, page * 100 + 99);
           if (itemFilter) query = query.eq("item_id", itemFilter);
           if (typeFilter) query = query.eq("type", typeFilter);
@@ -739,7 +753,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           fetched = remote.map((row) => ({
             id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
             type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
-            note: row.note, createdAt: row.created_at, deviceTime: row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
+            note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
           }));
           nextHasMore = remote.length === 100;
           await inventoryDb.movements.bulkPut(fetched as LocalMovement[]);
@@ -750,13 +764,13 @@ function MovementHistory({ data }: { data: InventoryData }) {
         const queued = data.movements.filter((movement) => movement.syncStatus !== "synced");
         const ids = new Set(fetched.map((row) => row.id));
         fetched = [...fetched, ...queued.filter((row) => !ids.has(row.id))]
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+          .sort(compareMovementEntryTime);
         if (active) {
           setRows((current) => {
             if (page === 0) return fetched;
             const existingIds = new Set(current.map((row) => row.id));
             return [...current, ...fetched.filter((row) => !existingIds.has(row.id))]
-              .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+              .sort(compareMovementEntryTime);
           });
           setHasMore(nextHasMore);
           setQueueCount(queued.filter((row) => row.syncStatus !== "synced").length);
@@ -765,7 +779,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
         if (active) {
           setHistoryError("Couldn’t load the latest history. Showing saved entries from this phone.");
           setHistoryErrorDetail(error instanceof Error ? error.message : String(error));
-          setRows([...data.movements].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+          setRows([...data.movements].sort(compareMovementEntryTime));
           setHasMore(false);
         }
       } finally {
@@ -796,19 +810,21 @@ function MovementHistory({ data }: { data: InventoryData }) {
       if (toDate && new Date(row.createdAt) >= new Date(dateAfterEnd(toDate))) return false;
       return true;
     });
+    matching.sort(compareMovementEntryTime);
     const grouped = new Map<string, ExportRow[]>();
     for (const row of matching) {
       const item = itemById.get(row.itemId);
       const clientName = clientById.get(item?.clientId ?? "")?.name ?? "Client";
       const groupRows = grouped.get(clientName) ?? [];
       groupRows.push({
-        date: new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt)),
+        date: new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(row))),
         item: `${item?.name ?? "Item"}${item?.unit ? ` (${item.unit})` : ""}`,
-        type: row.type,
+        type: movementLabel(row.type),
+        rider: row.riderId ? riderById.get(row.riderId)?.name ?? "Rider" : "",
         quantity: signedQty(row),
         reference: row.reference ?? "",
         destination: row.destination ?? "",
-        note: row.note ?? "",
+        note: row.type === "adjust" ? correctionDescription(row, sourceRows) : row.note ?? "",
       });
       grouped.set(clientName, groupRows);
     }
@@ -819,9 +835,9 @@ function MovementHistory({ data }: { data: InventoryData }) {
     let allRows: MovementRow[] = [];
     if (data.online && data.workspaceId) {
       for (let offset = 0; ; offset += 1000) {
-        let query = data.supabase.from("movements")
-          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
-          .eq("workspace_id", data.workspaceId).order("created_at", { ascending: false })
+        let query = data.supabase.from("movement_entry_times")
+          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
+        .eq("workspace_id", data.workspaceId).order("entry_time", { ascending: false })
           .range(offset, offset + 999);
         if (itemFilter) query = query.eq("item_id", itemFilter);
         if (typeFilter) query = query.eq("type", typeFilter);
@@ -832,7 +848,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
         const batch: MovementRow[] = result.data.map((row) => ({
           id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
-          note: row.note, createdAt: row.created_at, deviceTime: row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
+          note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
         }));
         allRows.push(...batch);
         await inventoryDb.movements.bulkPut(batch as LocalMovement[]);
@@ -858,6 +874,18 @@ function MovementHistory({ data }: { data: InventoryData }) {
     setCorrectErrorDetail("");
     setCorrectErrorFieldId(undefined);
     setCorrectMessage("");
+  }
+
+  function correctionDescription(row: MovementRow, sourceRows: MovementRow[] = rows) {
+    const targetId = correctionTargetId(row.note);
+    const source = targetId ? sourceRows.find((candidate) => candidate.id === targetId) : undefined;
+    const reasonText = visibleMovementNote(row.note)
+      .replace(/^Correction of .*?\. Reason:\s*/, "")
+      .replace(/^Correction for [^:]+:\s*/, "");
+    if (!source) return visibleMovementNote(row.note).replace(/^Correction for [^:]+:/, "Correction of an earlier movement:");
+    const item = itemById.get(source.itemId);
+    const date = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(movementEntryTime(source)));
+    return `Correction of ${movementLabel(source.type)} ${formatQuantity(signedQty(source))} ${item?.unit ?? "pieces"} on ${date}. Reason: ${reasonText}`;
   }
 
   async function saveCorrection(event: FormEvent<HTMLFormElement>) {
@@ -887,7 +915,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
       qty: parsedQty,
       reference: correcting.reference,
       destination: null,
-      note: `Correction for ${correcting.id}: ${reason.trim()}`,
+      note: `Correction of ${movementLabel(correcting.type)} ${formatQuantity(signedQty(correcting))} ${itemById.get(correcting.itemId)?.unit ?? "pieces"} on ${new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(movementEntryTime(correcting)))}. Reason: ${reason.trim()}\n[correction:${correcting.id}]`,
       createdAt: deviceTime,
       deviceTime,
       syncStatus: "pending",
@@ -935,8 +963,8 @@ function MovementHistory({ data }: { data: InventoryData }) {
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[auto_minmax(180px,1fr)_auto_auto] lg:items-center" aria-label="Filter history">
         <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:col-span-2 sm:mx-0 sm:px-0 lg:col-span-1">
         <button type="button" aria-pressed={!typeFilter && !clientFilter && !itemFilter && !fromDate && !toDate} onClick={resetFilters} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-semibold transition ${!typeFilter && !clientFilter && !itemFilter && !fromDate && !toDate ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>All</button>
-        <button type="button" aria-pressed={typeFilter === "in"} onClick={() => { setTypeFilter(typeFilter === "in" ? "" : "in"); setPage(0); }} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${typeFilter === "in" ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>Stock In</button>
-        <button type="button" aria-pressed={typeFilter === "out"} onClick={() => { setTypeFilter(typeFilter === "out" ? "" : "out"); setPage(0); }} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${typeFilter === "out" ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>Stock Out</button>
+        <button type="button" aria-pressed={typeFilter === "in"} onClick={() => { setTypeFilter(typeFilter === "in" ? "" : "in"); setPage(0); }} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${typeFilter === "in" ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>Received</button>
+        <button type="button" aria-pressed={typeFilter === "out"} onClick={() => { setTypeFilter(typeFilter === "out" ? "" : "out"); setPage(0); }} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${typeFilter === "out" ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>Out</button><button type="button" aria-pressed={typeFilter === "return"} onClick={() => { setTypeFilter(typeFilter === "return" ? "" : "return"); setPage(0); }} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${typeFilter === "return" ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>Returned</button>
         </div>
         <div className="relative"><select aria-label="Filter by client" value={clientFilter} onChange={(event) => { setClientFilter(event.target.value); setItemFilter(""); setPage(0); }} className="h-11 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary"><option value="">All clients</option>{data.clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div>
         <button type="button" aria-pressed={dateFilterOpen || Boolean(fromDate || toDate)} onClick={() => setDateFilterOpen((open) => !open)} className={`inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-4 text-sm font-medium transition ${dateFilterOpen || fromDate || toDate ? "bg-primary text-white" : "border border-border bg-white text-slate-700 hover:bg-surface"}`}><CalendarDays size={15} /> Date</button>
@@ -956,19 +984,20 @@ function MovementHistory({ data }: { data: InventoryData }) {
     <section className="mt-5 overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
       {visibleRows.length ? <>
         <div className="hidden overflow-x-auto lg:block">
-          <table className="w-full min-w-[900px] text-left text-sm">
-            <thead className="bg-slate-50 text-xs uppercase tracking-wide text-muted"><tr><th scope="col" className="px-5 py-4 font-semibold">Item</th><th scope="col" className="px-5 py-4 font-semibold">Client</th><th scope="col" className="px-5 py-4 font-semibold">Movement</th><th scope="col" className="px-5 py-4 font-semibold">Reference / destination</th><th scope="col" className="px-5 py-4 font-semibold">Time</th><th scope="col" className="px-5 py-4"><span className="sr-only">Actions</span></th></tr></thead>
+          <table className="w-full min-w-[1040px] text-left text-sm">
+            <thead className="bg-slate-50 text-xs uppercase tracking-wide text-muted"><tr><th scope="col" className="px-5 py-4 font-semibold">Item</th><th scope="col" className="px-5 py-4 font-semibold">Client</th><th scope="col" className="px-5 py-4 font-semibold">Movement</th><th scope="col" className="px-5 py-4 font-semibold">Rider</th><th scope="col" className="px-5 py-4 font-semibold">Reference / destination</th><th scope="col" className="px-5 py-4 font-semibold">Entry time</th><th scope="col" className="px-5 py-4"><span className="sr-only">Actions</span></th></tr></thead>
             <tbody className="divide-y divide-border">{visibleRows.map((row) => {
               const item = itemById.get(row.itemId);
               const client = item ? clientById.get(item.clientId) : undefined;
               const impact = signedQty(row);
               const typeTone = row.type === "in" ? "bg-blue-50 text-primary" : row.type === "out" ? "bg-slate-100 text-slate-700" : "bg-indigo-50 text-indigo-700";
               return <tr key={row.id} className="hover:bg-slate-50">
-                <td className="px-5 py-4"><p className="font-semibold text-foreground">{item?.name ?? "Item"}</p><p className="mt-1 text-xs text-muted">{item?.unit ?? ""}</p></td>
+                <td className="px-5 py-4"><p className="font-semibold text-foreground">{item?.name ?? "Item"}</p><p className="mt-1 text-xs text-muted">{item?.unit ?? ""}</p>{wasCorrected(row) && <span className="mt-1 inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">Corrected</span>}</td>
                 <td className="px-5 py-4 text-sm text-muted">{client?.name ?? "Client"}</td>
                 <td className="px-5 py-4"><span className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${typeTone}`}>{movementLabel(row.type)} {impact > 0 ? "+" : ""}{formatQuantity(impact)} {item?.unit ?? ""}</span>{row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-1 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-blue-800"}`}>{row.syncStatus === "failed" ? "Couldn't upload" : "Waiting to upload"}</p>}</td>
-                <td className="max-w-64 px-5 py-4"><p className="truncate text-sm text-foreground">{row.reference || "No reference"}</p>{row.destination && <p className="mt-1 truncate text-xs text-muted">To {row.destination}</p>}{row.type === "adjust" && row.note && <p className="mt-1 truncate text-xs text-muted">Reason: {row.note}</p>}</td>
-                <td className="whitespace-nowrap px-5 py-4 text-sm text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt))}</td>
+                <td className="px-5 py-4 text-sm text-muted">{row.riderId ? riderById.get(row.riderId)?.name ?? "Rider" : "—"}</td>
+                <td className="max-w-64 px-5 py-4"><p className="truncate text-sm text-foreground">{row.type === "adjust" ? "—" : row.reference || "No reference"}</p>{row.destination && <p className="mt-1 truncate text-xs text-muted">To {row.destination}</p>}{row.type === "adjust" && row.note && <p className="mt-1 whitespace-pre-wrap break-words text-xs text-muted">{correctionDescription(row)}</p>}</td>
+                <td className="whitespace-nowrap px-5 py-4 text-sm text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(row)))}</td>
                 <td className="px-5 py-4 text-right"><button type="button" onClick={() => openCorrection(row)} className="min-h-9 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></td>
               </tr>;
             })}</tbody>
@@ -980,10 +1009,10 @@ function MovementHistory({ data }: { data: InventoryData }) {
           const impact = signedQty(row);
           const typeTone = row.type === "in" ? "bg-blue-50 text-primary" : row.type === "out" ? "bg-slate-100 text-slate-700" : "bg-indigo-50 text-indigo-700";
           return <li key={row.id} className="px-4 py-4">
-            <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item?.name ?? "Item"}</p><p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{row.reference ? ` / ${row.reference}` : ""}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${typeTone}`}>{movementLabel(row.type)}</span></div>
-            <div className="mt-3 flex items-center justify-between gap-3"><div><p className={`text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)} <span className="text-xs font-medium text-muted">{item?.unit ?? ""}</span></p><p className="mt-1 text-[11px] text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt))}{row.destination ? ` / To ${row.destination}` : ""}</p></div><button type="button" onClick={() => openCorrection(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></div>
+            <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item?.name ?? "Item"}</p>{wasCorrected(row) && <span className="mt-1 inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">Corrected</span>}<p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{row.type !== "adjust" && row.reference ? ` / ${row.reference}` : ""}{row.riderId ? ` · ${riderById.get(row.riderId)?.name ?? "Rider"}` : ""}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${typeTone}`}>{movementLabel(row.type)}</span></div>
+            <div className="mt-3 flex items-center justify-between gap-3"><div><p className={`text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)} <span className="text-xs font-medium text-muted">{item?.unit ?? ""}</span></p><p className="mt-1 text-[11px] text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(row)))}{row.destination ? ` / To ${row.destination}` : ""}</p></div><button type="button" onClick={() => openCorrection(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></div>
             {row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-2 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-blue-800"}`}>{row.syncStatus === "failed" ? "Couldn't upload" : "Waiting to upload"}</p>}
-            {row.type === "adjust" && row.note && <p className="mt-2 line-clamp-2 text-xs text-muted">Reason: {row.note}</p>}
+            {row.type === "adjust" && row.note && <p className="mt-2 whitespace-pre-wrap break-words text-xs text-muted">{correctionDescription(row)}</p>}
           </li>;
         })}</ul>
       </> : <div className="px-6 py-14 text-center"><Search size={26} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{!data.items.length ? "Set up your inventory first" : page === 0 && !clientFilter && !itemFilter && !typeFilter && !fromDate && !toDate ? "No movements recorded yet" : "No movements found"}</p><p className="mt-1 text-sm text-muted">{!data.items.length ? "Add a client business and products, then record their stock movements." : page === 0 && !clientFilter && !itemFilter && !typeFilter && !fromDate && !toDate ? "Record a movement to start building your history." : "Try changing or clearing your filters."}</p>{!data.items.length && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link>}{data.items.length > 0 && page === 0 && !clientFilter && !itemFilter && !typeFilter && !fromDate && !toDate && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Record first movement</Link>}</div>}

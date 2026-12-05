@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { Check, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
@@ -24,15 +25,12 @@ export function DispatchPage() {
   const [userId, setUserId] = useState("");
   const [mode, setMode] = useState<"out" | "return">("out");
   const [riderId, setRiderId] = useState("");
-  const [addRiderOpen, setAddRiderOpen] = useState(false);
-  const [newRiderName, setNewRiderName] = useState("");
   const [lines, setLines] = useState<DispatchLine[]>([newLine()]);
   const [returnMovementId, setReturnMovementId] = useState("");
   const [returnQty, setReturnQty] = useState("");
   const [date, setDate] = useState(localDate);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [online, setOnline] = useState(true);
   const [error, setError] = useState("");
   const [errorDetail, setErrorDetail] = useState("");
   const [errorFieldId, setErrorFieldId] = useState<string | undefined>();
@@ -98,10 +96,10 @@ export function DispatchPage() {
         }
       }
     }
-    setOnline(navigator.onLine); setLoading(false);
+    setLoading(false);
   }, [supabase]);
 
-  useEffect(() => { void refresh().catch(() => { showError("Couldn't load your latest data. Saved data on this phone is still available."); setLoading(false); }); const onOnline = () => void refresh(); const onOffline = () => setOnline(false); window.addEventListener("online", onOnline); window.addEventListener("offline", onOffline); return () => { window.removeEventListener("online", onOnline); window.removeEventListener("offline", onOffline); }; }, [refresh]);
+  useEffect(() => { void refresh().catch(() => { showError("Couldn't load your latest data. Saved data on this phone is still available."); setLoading(false); }); const onOnline = () => void refresh(); window.addEventListener("online", onOnline); return () => { window.removeEventListener("online", onOnline); }; }, [refresh]);
   useEffect(() => { if (riders.length === 1) setRiderId(riders[0].id); }, [riders]);
 
   const balanceFor = (movement: LocalMovement) => movement.qty - movements
@@ -131,7 +129,7 @@ export function DispatchPage() {
   function changeLine(id: string, field: keyof DispatchLine, value: string) { setStartAnotherAvailable(false); setLines((current) => current.map((line) => line.id === id ? { ...line, [field]: value, ...(field === "clientId" ? { itemId: "" } : {}) } : line)); }
   function startAnotherRider() {
     setLines([newLine()]); setReturnMovementId(""); setReturnQty("");
-    if (riders.length > 1) setRiderId("");
+    setRiderId("");
     setStartAnotherAvailable(false); dismissMessage(); dismissError();
   }
   async function retrySync() {
@@ -264,21 +262,6 @@ export function DispatchPage() {
     finally { setSaving(false); }
   }
 
-  async function addRiderInline(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!navigator.onLine) { showError("You’re offline. Try again when you’re back online."); return; }
-    if (!workspaceId || !newRiderName.trim()) { showError("Enter the rider’s name.", { fieldId: "dispatch-new-rider" }); return; }
-    setSaving(true); dismissError();
-    try {
-      const { data, error: insertError } = await supabase.from("riders").insert({ workspace_id: workspaceId, name: newRiderName.trim(), active: true }).select("id,workspace_id,name,active").single();
-      if (insertError) throw insertError;
-      const rider: CachedRider = { id: data.id, workspaceId: data.workspace_id, name: data.name, active: data.active };
-      await inventoryDb.riders.put(rider); setRiders((prev) => [...prev, rider].sort((a, b) => a.name.localeCompare(b.name))); setRiderId(rider.id);
-      setNewRiderName(""); setAddRiderOpen(false); showSaved(`${rider.name} added and selected.`);
-    } catch (e) { showError("Couldn't add this rider. Check the name and try again.", { details: e instanceof Error ? e.message : String(e), fieldId: "dispatch-new-rider" }); }
-    finally { setSaving(false); }
-  }
-
   function clearCurrentForm() {
     setStartAnotherAvailable(false);
     if (mode === "out") setLines([newLine()]);
@@ -292,7 +275,7 @@ export function DispatchPage() {
     {loading ? <div role="status" aria-busy="true" className="mt-6 animate-pulse rounded-2xl border border-border bg-white p-8 text-sm text-muted">Loading Dispatch…</div> : <>
       <div className="mt-6 grid grid-cols-2 gap-2 sm:max-w-lg"><button type="button" aria-pressed={mode === "out"} onClick={() => { setMode("out"); setStartAnotherAvailable(false); dismissError(); dismissMessage(); }} className={`min-h-12 rounded-xl border px-4 text-sm font-semibold ${mode === "out" ? "border-slate-700 bg-slate-700 text-white" : "border-border bg-white text-slate-700"}`}>Out to rider</button><button type="button" aria-pressed={mode === "return"} onClick={() => { setMode("return"); setStartAnotherAvailable(false); dismissError(); dismissMessage(); }} className={`min-h-12 rounded-xl border px-4 text-sm font-semibold ${mode === "return" ? "border-primary-dark bg-white text-primary-dark ring-1 ring-primary-dark" : "border-border bg-white text-slate-700"}`}>Return</button></div>
       <form onSubmit={mode === "out" ? saveOut : saveReturn} className="mt-4 space-y-5 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_12px_rgba(30,64,175,0.05)] sm:p-6">
-        <div className="grid gap-4 sm:grid-cols-2"><div><div className="mb-2 flex items-center justify-between gap-2"><label htmlFor="dispatch-rider" className="block text-sm font-semibold">Rider <span className="text-error">*</span></label><button type="button" onClick={() => { setAddRiderOpen((open) => !open); dismissError(); }} className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface"><Plus size={16} />Add rider</button></div><select id="dispatch-rider" value={riderId} onChange={(e) => { setRiderId(e.target.value); setReturnMovementId(""); setStartAnotherAvailable(false); }} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose rider</option>{riders.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>{addRiderOpen && <form onSubmit={addRiderInline} className="mt-2 flex gap-2"><label htmlFor="dispatch-new-rider" className="sr-only">New rider name</label><input id="dispatch-new-rider" autoFocus value={newRiderName} onChange={(e) => setNewRiderName(e.target.value)} placeholder="Rider name" className="h-11 min-w-0 flex-1 rounded-lg border border-border px-3 text-sm" /><button type="submit" disabled={saving || !online} title={!online ? "Connect to the internet to add a rider." : saving ? "Saving rider�" : undefined} className="min-h-11 rounded-lg bg-primary px-3 text-xs font-semibold text-white disabled:opacity-50">Save</button></form>}{!online && addRiderOpen && <p className="mt-1 text-xs text-error">You’re offline. Try again when you’re back online.</p>}</div><div><label htmlFor="dispatch-date" className="mb-2 block text-sm font-semibold">Date</label><input id="dispatch-date" type="date" value={date} onChange={(e) => { setDate(e.target.value); setStartAnotherAvailable(false); }} required className="h-12 w-full rounded-xl border border-border px-3" /></div></div>
+        <div className="grid gap-4 sm:grid-cols-2"><div><label htmlFor="dispatch-rider" className="mb-2 block text-sm font-semibold">Rider <span className="text-error">*</span></label><select id="dispatch-rider" value={riderId} onChange={(e) => { setRiderId(e.target.value); setReturnMovementId(""); setStartAnotherAvailable(false); }} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose rider</option>{riders.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>{riders.length === 0 && <p className="mt-2 text-sm text-muted">No riders yet. <Link href="/settings" className="font-semibold text-primary underline">Add riders in Settings</Link></p>}</div><div><label htmlFor="dispatch-date" className="mb-2 block text-sm font-semibold">Date</label><input id="dispatch-date" type="date" value={date} onChange={(e) => { setDate(e.target.value); setStartAnotherAvailable(false); }} required className="h-12 w-full rounded-xl border border-border px-3" /></div></div>
         {mode === "out" ? <>
           <div className="space-y-4">{lines.map((line, index) => { const clientItems = items.filter((item) => item.clientId === line.clientId); const item = items.find((x) => x.id === line.itemId); const overlay = item ? movements.filter((m) => m.itemId === item.id && m.syncStatus !== "synced").reduce((sum, m) => sum + (m.type === "in" || m.type === "return" ? m.qty : m.type === "out" ? -m.qty : m.qty), 0) : 0; return <section key={line.id} className="rounded-xl border border-border bg-slate-50 p-4"><div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-semibold text-foreground">Product {index + 1}</h2>{lines.length > 1 && <button type="button" aria-label={`Remove line ${index + 1}`} onClick={() => setLines((prev) => prev.filter((x) => x.id !== line.id))} className="flex size-11 items-center justify-center rounded-lg text-muted hover:bg-white hover:text-error"><Trash2 size={17} /></button>}</div><div className="grid gap-3 sm:grid-cols-2"><div><label className="mb-1.5 block text-xs font-semibold">Client</label><select id={`dispatch-line-${line.id}-client`} aria-label={`Client for line ${index+1}`} value={line.clientId} onChange={(e) => changeLine(line.id, "clientId", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose client</option>{clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div><div><label className="mb-1.5 block text-xs font-semibold">Product</label><select id={`dispatch-line-${line.id}-item`} aria-label={`Product for line ${index+1}`} value={line.itemId} onChange={(e) => changeLine(line.id, "itemId", e.target.value)} required disabled={!line.clientId} className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose product</option>{clientItems.map((i) => <option key={i.id} value={i.id}>{i.name} · {i.onHand} {i.unit}</option>)}</select>{item && <p className="mt-1 text-xs text-muted">{fmt(item.onHand + overlay)} {item.unit} on hand</p>}</div><div><label className="mb-1.5 block text-xs font-semibold">Quantity going out</label><input id={`dispatch-line-${line.id}-qty`} aria-label={`Quantity for line ${index+1}`} type="number" min="1" step="1" inputMode="numeric" value={line.qty} onChange={(e) => changeLine(line.id, "qty", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div><div><label className="mb-1.5 block text-xs font-semibold">Amount (₦) · enter manually</label><input id={`dispatch-line-${line.id}-amount`} aria-label={`Amount for line ${index+1}`} type="number" min="0" step="0.01" inputMode="decimal" value={line.amount} onChange={(e) => changeLine(line.id, "amount", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div><div><label className="mb-1.5 block text-xs font-semibold">Where it is going</label><input list={`dest-${line.id}`} value={line.destination} onChange={(e) => changeLine(line.id, "destination", e.target.value)} placeholder="Destination or recipient" className="h-12 w-full rounded-xl border border-border bg-white px-3" /><datalist id={`dest-${line.id}`}>{destinations.map((d) => <option key={d} value={d} />)}</datalist></div><div><label className="mb-1.5 block text-xs font-semibold">Waybill / reference · optional</label><input value={line.reference} onChange={(e) => changeLine(line.id, "reference", e.target.value)} className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div></div></section>; })}</div>
           <button type="button" onClick={() => { setStartAnotherAvailable(false); setLines((prev) => [...prev, newLine()]); }} className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface"><Plus size={17} /> Add another product</button>
