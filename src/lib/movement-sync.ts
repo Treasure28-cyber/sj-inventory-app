@@ -12,6 +12,19 @@ export interface MovementSyncResult {
   errors: string[];
 }
 
+function matchesPayload(row: unknown, payload: Record<string, unknown>) {
+  if (!row || typeof row !== "object") return false;
+  const record = row as Record<string, unknown>;
+  return Object.entries(payload).every(([key, expected]) => {
+    const actual = record[key];
+    if (typeof expected === "number") return Number(actual) === expected;
+    if (typeof expected === "string" && key.endsWith("_at") && typeof actual === "string") {
+      return Date.parse(actual) === Date.parse(expected);
+    }
+    return actual === expected;
+  });
+}
+
 function describeSyncError(error: unknown): string {
   if (error && typeof error === "object") {
     const value = error as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown };
@@ -25,6 +38,23 @@ function describeSyncError(error: unknown): string {
 function signedQty(movement: LocalMovement) {
   if (movement.type === "out") return -movement.qty;
   return movement.qty;
+}
+
+async function insertOrConfirmDuplicate(
+  insert: PromiseLike<{ error: { code?: string; message: string } | null }>,
+  confirmDuplicate: () => PromiseLike<{ data: unknown; error: { message: string } | null }>,
+  description: string,
+) {
+  const { error } = await insert;
+  if (!error) return false;
+  if (error.code !== "23505") throw error;
+
+  // Inserts are idempotent by UUID. Confirm the prior row before treating a
+  // unique-key collision as a successful retry; this avoids requiring UPDATE.
+  const existing = await confirmDuplicate();
+  if (existing.error) throw existing.error;
+  if (!existing.data) throw new Error(`${description} already exists with different data.`);
+  return true;
 }
 
 export async function syncPendingMovements(
@@ -44,18 +74,23 @@ export async function syncPendingMovements(
     await inventoryDb.movements.update(movement.id, { syncStatus: "syncing", syncError: undefined });
     try {
       if (movement.runId && movement.type === "out") {
-        const { error: runError } = await supabase.from("dispatch_runs").upsert({
+        const run = {
           id: movement.runId,
           workspace_id: movement.workspaceId,
           rider_id: movement.riderId,
           reference: movement.reference,
           created_at: movement.createdAt,
-        }, { onConflict: "id", ignoreDuplicates: true });
-        if (runError) throw runError;
+        };
+        await insertOrConfirmDuplicate(
+          supabase.from("dispatch_runs").insert(run),
+          async () => {
+            const { data, error } = await supabase.from("dispatch_runs").select("*").eq("id", movement.runId!).maybeSingle();
+            return { data: matchesPayload(data, run) ? data : null, error };
+          },
+          "Dispatch run",
+        );
       }
-      const { data, error } = await supabase
-        .from("movements")
-        .upsert({
+      const payload = {
           id: movement.id,
           workspace_id: movement.workspaceId,
           item_id: movement.itemId,
@@ -71,21 +106,31 @@ export async function syncPendingMovements(
           note: movement.note,
           created_at: movement.createdAt,
           device_time: movement.deviceTime,
-        }, { onConflict: "id", ignoreDuplicates: true })
-        .select("id");
-
-      if (error) throw error;
+        };
+      const duplicateMovement = await insertOrConfirmDuplicate(
+        supabase.from("movements").insert(payload).select("id"),
+        async () => {
+          const { data, error } = await supabase.from("movements").select("*").eq("id", movement.id).maybeSingle();
+          return { data: matchesPayload(data, payload) ? data : null, error };
+        },
+        "Movement",
+      );
 
       if (movement.runId && movement.type === "out") {
-        const { error: lineError } = await supabase.from("dispatch_run_lines").upsert({
+        const line = {
           workspace_id: movement.workspaceId,
           run_id: movement.runId,
           movement_id: movement.id,
-        }, { onConflict: "workspace_id,movement_id", ignoreDuplicates: true });
-        if (lineError) throw lineError;
+        };
+        await insertOrConfirmDuplicate(
+          supabase.from("dispatch_run_lines").insert(line),
+          () => supabase.from("dispatch_run_lines").select("movement_id")
+            .eq("workspace_id", movement.workspaceId).eq("run_id", movement.runId!).eq("movement_id", movement.id).maybeSingle(),
+          "Dispatch run line",
+        );
       }
 
-      if (data?.length) {
+      if (!duplicateMovement) {
         await inventoryDb.transaction("rw", inventoryDb.movements, inventoryDb.items, async () => {
           const item = await inventoryDb.items.get(movement.itemId);
           if (item) await inventoryDb.items.put({ ...item, onHand: item.onHand + signedQty(movement) });
