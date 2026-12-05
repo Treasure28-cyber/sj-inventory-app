@@ -6,6 +6,22 @@ export interface SyncIdentity {
   userId: string;
 }
 
+export interface MovementSyncResult {
+  synced: number;
+  failed: number;
+  errors: string[];
+}
+
+function describeSyncError(error: unknown): string {
+  if (error && typeof error === "object") {
+    const value = error as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown };
+    return [value.code, value.message, value.details, value.hint]
+      .filter((part): part is string => typeof part === "string" && part.length > 0)
+      .join(" — ") || "Unknown database error";
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 function signedQty(movement: LocalMovement) {
   if (movement.type === "out") return -movement.qty;
   return movement.qty;
@@ -15,14 +31,15 @@ export async function syncPendingMovements(
   supabase: SupabaseClient,
   identity: SyncIdentity,
   onFailure: (message: string | null) => void,
-) {
+): Promise<MovementSyncResult> {
   const queued = await inventoryDb.movements
     .where("workspaceId")
     .equals(identity.workspaceId)
     .filter((movement) => movement.syncStatus === "pending" || movement.syncStatus === "failed")
     .sortBy("createdAt");
 
-  let failed = false;
+  let synced = 0;
+  const errors: string[] = [];
   for (const movement of queued) {
     await inventoryDb.movements.update(movement.id, { syncStatus: "syncing", syncError: undefined });
     try {
@@ -74,6 +91,7 @@ export async function syncPendingMovements(
           if (item) await inventoryDb.items.put({ ...item, onHand: item.onHand + signedQty(movement) });
           await inventoryDb.movements.update(movement.id, { syncStatus: "synced", syncError: undefined, includedInBase: true });
         });
+        synced += 1;
       } else {
         // A retry may conflict with a row written before a lost response. Refresh the server balance.
         const { data: level } = await supabase
@@ -91,15 +109,18 @@ export async function syncPendingMovements(
             includedInBase: Boolean(level),
           });
         });
+        synced += 1;
       }
-    } catch {
-      failed = true;
+    } catch (error) {
+      const description = describeSyncError(error);
+      errors.push(description);
       await inventoryDb.movements.update(movement.id, {
         syncStatus: "failed",
-        syncError: "Could not sync this movement.",
+        syncError: description,
       });
     }
   }
 
-  onFailure(failed ? "One or more movements failed to sync." : null);
+  onFailure(errors.length ? `One or more movements failed to sync: ${errors[0]}` : null);
+  return { synced, failed: errors.length, errors };
 }

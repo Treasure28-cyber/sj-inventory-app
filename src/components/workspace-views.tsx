@@ -121,9 +121,9 @@ function useInventorySnapshot() {
     for (const movement of interrupted) {
       await inventoryDb.movements.update(movement.id, { syncStatus: "pending" });
     }
-    let queueSyncFailed = false;
+    let queueSyncMessage = "";
     await syncPendingMovements(supabase, { workspaceId: currentWorkspace, userId: session.user.id }, (message) => {
-      queueSyncFailed = Boolean(message);
+      queueSyncMessage = message ?? "";
     });
 
     const queuedLocal = await inventoryDb.movements.where("workspaceId").equals(currentWorkspace)
@@ -176,7 +176,7 @@ function useInventorySnapshot() {
     await refreshLocal(currentWorkspace);
     setUserId(session.user.id);
     setOnline(true);
-    setError(queueSyncFailed ? "Some saved movements are still waiting to sync. They remain saved on this device and will retry." : "");
+    setError(queueSyncMessage || "");
   }, [refreshLocal, supabase]);
 
   useEffect(() => {
@@ -203,7 +203,10 @@ function useInventorySnapshot() {
       void refreshOnline().catch(() => setError("Could not refresh workspace data. Showing saved data."));
     };
     const handleOffline = () => setOnline(false);
-    const handleLocalUpdate = () => { void refreshLocal(); };
+    const handleLocalUpdate = () => {
+      void refreshLocal();
+      if (navigator.onLine) void refreshOnline().catch(() => setError("Could not refresh shared workspace data. Check the sync status before retrying the action."));
+    };
     void load();
     window.addEventListener("online", handleOnline);
     window.addEventListener("focus", handleOnline);
