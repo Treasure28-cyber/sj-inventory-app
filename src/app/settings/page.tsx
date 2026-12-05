@@ -4,6 +4,7 @@ import { ArrowLeft, LogOut } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import { signOut } from "./actions";
 import { RiderManagement } from "@/components/rider-management";
+import { FeedbackPreferences } from "@/components/feedback-preferences";
 
 // Settings is personalized and reads the signed-in user's request cookies.
 export const dynamic = "force-dynamic";
@@ -37,10 +38,11 @@ export default async function SettingsPage() {
       <section className="mt-7 rounded-2xl border border-border bg-white p-5 sm:p-6">
         <div className="flex items-center gap-4 sm:gap-5">
           <span aria-hidden="true" className="flex size-14 shrink-0 items-center justify-center rounded-full bg-primary text-lg font-semibold text-white sm:size-16">{initials}</span>
-          <div className="min-w-0"><h2 className="truncate text-lg font-semibold text-foreground sm:text-xl">{displayName}</h2><p className="mt-1 break-all text-sm text-muted">{user.email}</p><p className="mt-1 text-sm text-muted">{workspaceDetails || "No workspace linked"}</p></div>
+          <div className="min-w-0"><h2 className="truncate text-lg font-semibold text-foreground sm:text-xl">{displayName}</h2><p className="mt-1 break-all text-sm text-muted">{user.email}</p><p className="mt-1 text-sm text-muted">{workspaceDetails || "No business linked"}</p></div>
         </div>
       </section>
       <RiderManagement />
+      <FeedbackPreferences />
       <section className="mt-5 overflow-hidden rounded-2xl border border-border bg-white">
         <div className="border-b border-border bg-slate-50 px-5 py-4 sm:px-6"><h2 className="text-sm font-semibold text-foreground">Account</h2></div>
         <form action={signOut} className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">

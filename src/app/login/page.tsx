@@ -61,7 +61,7 @@ export default function LoginPage() {
             {pending && <LoaderCircle size={17} className="animate-spin" />}{pending ? "Signing in…" : "Sign in"}
           </button>
         </form>
-        <p className="mt-6 text-center text-xs text-muted">Need access? Ask your workspace owner.</p>
+        <p className="mt-6 text-center text-xs text-muted">Need access? Ask your business owner.</p>
       </section>
     </main>
   );

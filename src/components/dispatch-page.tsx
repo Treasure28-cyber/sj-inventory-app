@@ -1,10 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertCircle, Check, LoaderCircle, Plus, Trash2, WifiOff } from "lucide-react";
+import { Check, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedClient, type CachedItem, type CachedRider, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements } from "@/lib/movement-sync";
+import { ActionFeedback, type FeedbackKind } from "@/components/action-feedback";
+import { playActionFeedback } from "@/lib/action-feedback";
 
 type DispatchLine = { id: string; clientId: string; itemId: string; qty: string; amount: string; destination: string; reference: string };
 
@@ -32,7 +34,21 @@ export function DispatchPage() {
   const [saving, setSaving] = useState(false);
   const [online, setOnline] = useState(true);
   const [error, setError] = useState("");
+  const [errorDetail, setErrorDetail] = useState("");
+  const [errorFieldId, setErrorFieldId] = useState<string | undefined>();
   const [message, setMessage] = useState("");
+  const [messageKind, setMessageKind] = useState<FeedbackKind>("success");
+
+  const dismissError = useCallback(() => { setError(""); setErrorDetail(""); setErrorFieldId(undefined); }, []);
+  const dismissMessage = useCallback(() => setMessage(""), []);
+  function showError(text: string, options: { details?: string; fieldId?: string } = {}) {
+    setError(text); setErrorDetail(options.details ?? ""); setErrorFieldId(options.fieldId);
+    setMessage("");
+  }
+  function showSaved(text: string, onThisDevice = false) {
+    setError(""); setErrorDetail(""); setErrorFieldId(undefined);
+    setMessageKind(onThisDevice ? "offline" : "success"); setMessage(text); playActionFeedback();
+  }
 
   const refresh = useCallback(async () => {
     const storedWorkspace = await inventoryDb.settings.get("workspaceId");
@@ -77,14 +93,15 @@ export function DispatchPage() {
           });
           setWorkspaceId(wid); setUserId(session.user.id); setClients(cc); setItems(ii); setRiders(rriders); setMovements(mergedMovements);
           await inventoryDb.settings.bulkPut([{ key: "workspaceId", value: wid }, { key: "userId", value: session.user.id }]);
-          setError(syncResult.errors.length ? `Saved dispatches are waiting to sync: ${syncResult.errors[0]}` : "");
+          if (syncResult.errors.length) showError("Couldn't upload, tap to try again.", { details: syncResult.errors[0] });
         }
       }
     }
     setOnline(navigator.onLine); setLoading(false);
   }, [supabase]);
 
-  useEffect(() => { void refresh().catch(() => { setError("Could not refresh the workspace. Saved data on this device is still available."); setLoading(false); }); const onOnline = () => void refresh(); const onOffline = () => setOnline(false); window.addEventListener("online", onOnline); window.addEventListener("offline", onOffline); return () => { window.removeEventListener("online", onOnline); window.removeEventListener("offline", onOffline); }; }, [refresh]);
+  useEffect(() => { void refresh().catch(() => { showError("Couldn't load your latest data. Saved data on this phone is still available."); setLoading(false); }); const onOnline = () => void refresh(); const onOffline = () => setOnline(false); window.addEventListener("online", onOnline); window.addEventListener("offline", onOffline); return () => { window.removeEventListener("online", onOnline); window.removeEventListener("offline", onOffline); }; }, [refresh]);
+  useEffect(() => { if (riders.length === 1) setRiderId(riders[0].id); }, [riders]);
 
   const balanceFor = (movement: LocalMovement) => movement.qty - movements
     .filter((ret) => ret.type === "return" && ret.riderId === riderId && ret.sourceMovementId === movement.id)
@@ -97,42 +114,57 @@ export function DispatchPage() {
   const hasUnconfirmedMovements = movements.some((movement) =>
     (movement.type === "out" || movement.type === "return") && movement.syncStatus !== "synced");
   const destinations = [...new Set(movements.map((m) => m.destination).filter((x): x is string => Boolean(x)))];
+  const waitingCount = movements.filter((movement) => movement.syncStatus !== "synced").length;
+  const riderName = riders.find((rider) => rider.id === riderId)?.name ?? "This rider";
+  const saveDisabledReason = loading || saving ? ""
+    : !workspaceId ? "Your account is still loading."
+      : !riderId ? "Choose a rider to continue."
+        : mode === "return"
+          ? !outstanding.length ? waitingOutSync ? "Wait for this rider’s dispatch to upload." : `${riderName} has nothing out to return.`
+            : !returnMovementId ? "Choose the goods being returned."
+              : !returnQty ? "Enter the quantity being returned."
+                : ""
+          : !lines.every((line) => line.clientId && line.itemId) ? "Choose a client and product for each line."
+            : !lines.every((line) => line.qty && line.amount.trim()) ? "Enter a quantity and amount for each line."
+              : "";
 
   function changeLine(id: string, field: keyof DispatchLine, value: string) { setLines((current) => current.map((line) => line.id === id ? { ...line, [field]: value, ...(field === "clientId" ? { itemId: "" } : {}) } : line)); }
   async function retrySync() {
     if (!navigator.onLine || !workspaceId || !userId) return;
-    setSaving(true); setError(""); setMessage("");
+    setSaving(true); dismissError(); dismissMessage();
     try {
       const result = await syncPendingMovements(supabase, { workspaceId, userId }, () => {});
       if (result.failed) {
-        setError(`Dispatches remain saved on this device but not in the workspace. Sync error: ${result.errors[0]}`);
+        showError("Couldn't upload, tap to try again.", { details: result.errors[0] });
       } else {
-        setMessage("Pending dispatches and returns synced to the workspace.");
+        showSaved("Saved entries uploaded.");
         await refresh();
         window.dispatchEvent(new Event("sj-inventory-updated"));
       }
     } catch (syncError) {
-      setError(`Could not retry sync. ${syncError instanceof Error ? syncError.message : "Check the connection and try again."}`);
+      showError("Couldn't upload, tap to try again.", { details: syncError instanceof Error ? syncError.message : String(syncError) });
     } finally { setSaving(false); }
   }
-  function validateOut() {
-    if (!riderId) return "Choose the rider taking these goods.";
-    if (!date) return "Choose a dispatch date.";
-    for (const line of lines) {
+  function validateOut(): { message: string; fieldId: string } | null {
+    if (!riderId) return { message: "Choose a rider to continue.", fieldId: "dispatch-rider" };
+    if (!date) return { message: "Choose a dispatch date.", fieldId: "dispatch-date" };
+    for (const [index, line] of lines.entries()) {
+      const prefix = `dispatch-line-${line.id}`;
       const qty = Number(line.qty); const amount = Number(line.amount); const item = items.find((i) => i.id === line.itemId);
-      if (!line.clientId || !item) return "Choose a client and one of that client’s products for every line.";
-      if (!Number.isInteger(qty) || qty <= 0) return "Enter a whole quantity greater than zero for every line.";
-      if (line.amount.trim() === "" || !Number.isFinite(amount) || amount < 0) return "Enter the amount in naira for every dispatch line.";
+      if (!line.clientId) return { message: `Choose a client for product line ${index + 1}.`, fieldId: `${prefix}-client` };
+      if (!item) return { message: `Choose a product for line ${index + 1}.`, fieldId: `${prefix}-item` };
+      if (!Number.isInteger(qty) || qty <= 0) return { message: `Enter a whole quantity greater than zero for ${item.name}.`, fieldId: `${prefix}-qty` };
+      if (line.amount.trim() === "" || !Number.isFinite(amount) || amount < 0) return { message: `Enter the amount in naira for ${item.name}.`, fieldId: `${prefix}-amount` };
       const overlay = movements.filter((m) => m.itemId === item.id && m.syncStatus !== "synced").reduce((sum, m) => sum + (m.type === "in" || m.type === "return" ? m.qty : m.type === "out" ? -m.qty : m.qty), 0);
       const alreadyInForm = lines.filter((other) => other.itemId === item.id).reduce((sum, other) => sum + (Number(other.qty) || 0), 0);
-      if (alreadyInForm > item.onHand + overlay) return `Only ${fmt(item.onHand + overlay)} ${item.unit} on hand for ${item.name}; reduce the combined lines.`;
+      if (alreadyInForm > item.onHand + overlay) return { message: `Only ${fmt(item.onHand + overlay)} ${item.unit} on hand for ${item.name}. Reduce the quantity.`, fieldId: `${prefix}-qty` };
     }
-    return "";
+    return null;
   }
 
   async function saveOut(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); const issue = validateOut(); if (issue) { setError(issue); return; }
-    setSaving(true); setError(""); setMessage("");
+    event.preventDefault(); const issue = validateOut(); if (issue) { showError(issue.message, { fieldId: issue.fieldId }); return; }
+    setSaving(true); dismissError(); dismissMessage();
     const runId = crypto.randomUUID(); const createdAt = new Date(`${date}T12:00:00`).toISOString(); const deviceTime = new Date().toISOString();
     const records: LocalMovement[] = lines.map((line) => ({ id: crypto.randomUUID(), workspaceId, itemId: line.itemId, userId, type: "out", qty: Number(line.qty), riderId, runId, amountNaira: Number(line.amount), reference: line.reference.trim() || null, destination: line.destination.trim() || null, note: null, createdAt, deviceTime, syncStatus: "pending", includedInBase: false }));
     let savedLocally = false;
@@ -144,7 +176,7 @@ export function DispatchPage() {
       setLines([newLine()]);
       if (!navigator.onLine) {
         setMovements((prev) => [...records, ...prev]);
-        setMessage(`Dispatch saved on this device for ${riders.find((r) => r.id === riderId)?.name ?? "the rider"}. It will sync when you reconnect.`);
+        showSaved("Saved on this phone. It will upload when you're back online.", true);
         window.dispatchEvent(new Event("sj-inventory-updated"));
         return;
       }
@@ -156,16 +188,22 @@ export function DispatchPage() {
       setItems(await inventoryDb.items.where("workspaceId").equals(workspaceId).toArray());
       const failedRecords = savedRecords.filter((record) => record.syncStatus !== "synced");
       if (failedRecords.length) {
-        const detail = failedRecords.find((record) => record.syncError)?.syncError ?? result.errors[0] ?? "The workspace did not confirm the save.";
-        setError(`Dispatch is saved on this device but not in the workspace yet. Sync error: ${detail}`);
+        const detail = failedRecords.find((record) => record.syncError)?.syncError ?? result.errors[0] ?? "The save was not confirmed.";
+        showError("Saved on this phone. Couldn't upload, tap to try again.", { details: detail });
       } else {
-        setMessage(`Dispatch for ${riders.find((r) => r.id === riderId)?.name ?? "the rider"} synced to the workspace.`);
+        const refreshedItems = await inventoryDb.items.where("workspaceId").equals(workspaceId).toArray();
+        const summaries = records.map((record) => {
+          const item = refreshedItems.find((candidate) => candidate.id === record.itemId) ?? items.find((candidate) => candidate.id === record.itemId);
+          const before = items.find((candidate) => candidate.id === record.itemId)?.onHand ?? 0;
+          const after = item?.onHand ?? Math.max(0, before - record.qty);
+          return `${record.qty} ${record.qty === 1 ? item?.unit?.replace(/s$/, "") ?? "unit" : item?.unit ?? "units"} of ${item?.name ?? "product"} sent out; ${fmt(after)} ${item?.unit ?? "units"} on hand.`;
+        });
+        showSaved(`Out saved for ${riderName}. ${summaries.join(" ")}`);
       }
       window.dispatchEvent(new Event("sj-inventory-updated"));
     } catch (saveError) {
-      setError(savedLocally
-        ? `Dispatch is saved on this device but not in the workspace yet. ${saveError instanceof Error ? saveError.message : "Sync failed."}`
-        : `Dispatch was not saved. ${saveError instanceof Error ? saveError.message : "Could not save it on this device."}`);
+      const detail = saveError instanceof Error ? saveError.message : String(saveError);
+      showError(savedLocally ? "Saved on this phone. Couldn't upload, tap to try again." : "Couldn't save this dispatch. Check the highlighted fields and try again.", { details: detail });
     }
     finally { setSaving(false); }
   }
@@ -173,11 +211,11 @@ export function DispatchPage() {
   async function saveReturn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const qty = Number(returnQty);
-    if (!riderId) { setError("Choose the rider returning these goods."); return; }
-    if (!selectedOut || !selectedOutItem) { setError("Choose one of this rider’s outstanding dispatch lines."); return; }
-    if (selectedOut.syncStatus !== "synced") { setError("This dispatch is not confirmed in the workspace yet. Sync the dispatch before recording its return."); return; }
-    if (!Number.isInteger(qty) || qty <= 0 || qty > returnRemaining) { setError(`Enter a whole quantity from 1 to ${returnRemaining} ${selectedOutItem.unit}.`); return; }
-    setSaving(true); setError(""); setMessage("");
+    if (!riderId) { showError("Choose a rider to continue.", { fieldId: "dispatch-rider" }); return; }
+    if (!selectedOut || !selectedOutItem) { showError("Choose the goods being returned.", { fieldId: "outstanding-item" }); return; }
+    if (selectedOut.syncStatus !== "synced") { showError("Wait for this dispatch to upload before recording its return.", { fieldId: "outstanding-item" }); return; }
+    if (!Number.isInteger(qty) || qty <= 0 || qty > returnRemaining) { showError(`Enter a whole quantity from 1 to ${returnRemaining} ${selectedOutItem.unit}.`, { fieldId: "return-qty" }); return; }
+    setSaving(true); dismissError(); dismissMessage();
     const record: LocalMovement = { id: crypto.randomUUID(), workspaceId, itemId: selectedOut.itemId, userId, type: "return", qty, riderId, runId: selectedOut.runId ?? null, amountNaira: null, sourceMovementId: selectedOut.id, reference: null, destination: null, note: null, createdAt: new Date(`${date}T12:00:00`).toISOString(), deviceTime: new Date().toISOString(), syncStatus: "pending", includedInBase: false };
     let savedLocally = false;
     try {
@@ -189,7 +227,7 @@ export function DispatchPage() {
           .maybeSingle();
         if (sourceError) throw sourceError;
         if (!source || source.type !== "out" || source.item_id !== selectedOut.itemId || source.rider_id !== riderId) {
-          throw new Error("The selected dispatch is not present in the workspace for this rider and item.");
+          throw new Error("The selected dispatch could not be found for this rider and product.");
         }
       }
       await inventoryDb.movements.add(record); setMovements((prev) => [record, ...prev]);
@@ -200,54 +238,62 @@ export function DispatchPage() {
         if (savedRecord) setMovements((prev) => prev.map((movement) => movement.id === record.id ? savedRecord : movement));
         setItems(await inventoryDb.items.where("workspaceId").equals(workspaceId).toArray());
         if (!savedRecord || savedRecord.syncStatus !== "synced") {
-          const detail = savedRecord?.syncError ?? result.errors[0] ?? "The workspace did not confirm the save.";
-          setError(`Return is saved on this device but not in the workspace yet. Sync error: ${detail}`);
+          const detail = savedRecord?.syncError ?? result.errors[0] ?? "The save was not confirmed.";
+          showError("Saved on this phone. Couldn't upload, tap to try again.", { details: detail });
         } else {
-          setMessage(`Return of ${qty} ${selectedOutItem.unit} synced to the workspace.`);
+          const updatedItem = await inventoryDb.items.get(selectedOutItem.id);
+          const unit = qty === 1 ? selectedOutItem.unit.replace(/s$/, "") : selectedOutItem.unit;
+          showSaved(`Return saved. ${qty} ${unit} of ${selectedOutItem.name} is back in stock. ${fmt(updatedItem?.onHand ?? selectedOutItem.onHand + qty)} ${selectedOutItem.unit} on hand.`);
         }
       } else {
-        setMessage(`Return of ${qty} ${selectedOutItem.unit} is saved on this device and will sync when you reconnect.`);
+        const unit = qty === 1 ? selectedOutItem.unit.replace(/s$/, "") : selectedOutItem.unit;
+        showSaved(`Saved on this phone. It will upload when you're back online. ${qty} ${unit} of ${selectedOutItem.name} is recorded as a return.`, true);
       }
       setReturnQty(""); setReturnMovementId("");
       window.dispatchEvent(new Event("sj-inventory-updated"));
     } catch (saveError) {
-      setError(savedLocally
-        ? `Return is saved on this device but not in the workspace yet. ${saveError instanceof Error ? saveError.message : "Sync failed."}`
-        : `Return was not saved. ${saveError instanceof Error ? saveError.message : "Could not confirm its dispatch."}`);
+      const detail = saveError instanceof Error ? saveError.message : String(saveError);
+      showError(savedLocally ? "Saved on this phone. Couldn't upload, tap to try again." : "Couldn't save this return. Check the selected dispatch and try again.", { details: detail, fieldId: savedLocally ? undefined : "outstanding-item" });
     }
     finally { setSaving(false); }
   }
 
   async function addRiderInline(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!navigator.onLine) { setError("Connect to the internet to add a rider."); return; }
-    if (!workspaceId || !newRiderName.trim()) { setError("Enter the rider’s name."); return; }
-    setSaving(true); setError("");
+    if (!navigator.onLine) { showError("You’re offline. Try again when you’re back online."); return; }
+    if (!workspaceId || !newRiderName.trim()) { showError("Enter the rider’s name.", { fieldId: "dispatch-new-rider" }); return; }
+    setSaving(true); dismissError();
     try {
       const { data, error: insertError } = await supabase.from("riders").insert({ workspace_id: workspaceId, name: newRiderName.trim(), active: true }).select("id,workspace_id,name,active").single();
       if (insertError) throw insertError;
       const rider: CachedRider = { id: data.id, workspaceId: data.workspace_id, name: data.name, active: data.active };
       await inventoryDb.riders.put(rider); setRiders((prev) => [...prev, rider].sort((a, b) => a.name.localeCompare(b.name))); setRiderId(rider.id);
-      setNewRiderName(""); setAddRiderOpen(false); setMessage(`${rider.name} added and selected.`);
-    } catch (e) { setError(e instanceof Error ? e.message : "Could not add this rider."); }
+      setNewRiderName(""); setAddRiderOpen(false); showSaved(`${rider.name} added and selected.`);
+    } catch (e) { showError("Couldn't add this rider. Check the name and try again.", { details: e instanceof Error ? e.message : String(e), fieldId: "dispatch-new-rider" }); }
     finally { setSaving(false); }
   }
 
+  function clearCurrentForm() {
+    if (mode === "out") setLines([newLine()]);
+    else { setReturnMovementId(""); setReturnQty(""); }
+    dismissError(); dismissMessage();
+  }
+
   return <div className="mx-auto max-w-5xl">
-    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="text-sm font-medium text-primary">Daily operations</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Dispatch</h1><p className="mt-1.5 text-sm text-muted">Record goods taken by riders and what they bring back.</p></div><div className="rounded-full border border-border bg-white px-3 py-2 text-xs text-muted">{online ? "Sync enabled" : "Offline · saves on this device"}</div></div>
-    {error && <div role="alert" className="mt-5 flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-error sm:flex-row sm:items-center sm:justify-between"><p className="flex items-start gap-2"><AlertCircle size={17} className="mt-0.5 shrink-0" />{error}</p>{hasUnconfirmedMovements && <button type="button" onClick={() => void retrySync()} disabled={!online || saving} className="min-h-10 shrink-0 rounded-lg border border-red-300 px-3 text-sm font-semibold disabled:opacity-50">{saving ? "Retrying…" : "Retry sync"}</button>}</div>}{message && <p role="status" className="mt-5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-primary-dark">{message}</p>}{!online && <p className="mt-4 flex items-center gap-2 text-sm text-amber-800"><WifiOff size={16} />New movements save on this device and sync when reconnected.</p>}
+    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="text-sm font-medium text-primary">Daily operations</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Dispatch</h1><p className="mt-1.5 text-sm text-muted">Record goods taken by riders and what they bring back.</p></div><div className="rounded-full border border-border bg-white px-3 py-2 text-xs text-muted">{!online ? "Offline" : waitingCount ? `Waiting to upload (${waitingCount})` : "Online"}</div></div>
+    {error && <div className="mt-5"><ActionFeedback kind="error" message={error} details={errorDetail || undefined} fieldId={errorFieldId} onDismiss={dismissError} actionLabel={hasUnconfirmedMovements ? "Couldn't upload, tap to try again" : undefined} onAction={hasUnconfirmedMovements ? () => void retrySync() : undefined} /></div>}
     {loading ? <div className="mt-6 animate-pulse rounded-2xl border border-border bg-white p-8 text-sm text-muted">Loading dispatch form…</div> : <>
-      <div className="mt-6 grid grid-cols-2 gap-2 sm:max-w-lg"><button type="button" aria-pressed={mode === "out"} onClick={() => { setMode("out"); setError(""); setMessage(""); }} className={`min-h-12 rounded-xl border px-4 text-sm font-semibold ${mode === "out" ? "border-slate-700 bg-slate-700 text-white" : "border-border bg-white text-slate-700"}`}>Out to rider</button><button type="button" aria-pressed={mode === "return"} onClick={() => { setMode("return"); setError(""); setMessage(""); }} className={`min-h-12 rounded-xl border px-4 text-sm font-semibold ${mode === "return" ? "border-primary-dark bg-white text-primary-dark ring-1 ring-primary-dark" : "border-border bg-white text-slate-700"}`}>Return</button></div>
+      <div className="mt-6 grid grid-cols-2 gap-2 sm:max-w-lg"><button type="button" aria-pressed={mode === "out"} onClick={() => { setMode("out"); dismissError(); dismissMessage(); }} className={`min-h-12 rounded-xl border px-4 text-sm font-semibold ${mode === "out" ? "border-slate-700 bg-slate-700 text-white" : "border-border bg-white text-slate-700"}`}>Out to rider</button><button type="button" aria-pressed={mode === "return"} onClick={() => { setMode("return"); dismissError(); dismissMessage(); }} className={`min-h-12 rounded-xl border px-4 text-sm font-semibold ${mode === "return" ? "border-primary-dark bg-white text-primary-dark ring-1 ring-primary-dark" : "border-border bg-white text-slate-700"}`}>Return</button></div>
       <form onSubmit={mode === "out" ? saveOut : saveReturn} className="mt-4 space-y-5 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_12px_rgba(30,64,175,0.05)] sm:p-6">
-        <div className="grid gap-4 sm:grid-cols-2"><div><div className="mb-2 flex items-center justify-between gap-2"><label htmlFor="dispatch-rider" className="block text-sm font-semibold">Rider <span className="text-error">*</span></label><button type="button" onClick={() => { setAddRiderOpen((open) => !open); setError(""); }} className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface"><Plus size={16} />Add rider</button></div><select id="dispatch-rider" value={riderId} onChange={(e) => { setRiderId(e.target.value); setReturnMovementId(""); }} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="">Choose rider</option>{riders.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>{addRiderOpen && <form onSubmit={addRiderInline} className="mt-2 flex gap-2"><label htmlFor="dispatch-new-rider" className="sr-only">New rider name</label><input id="dispatch-new-rider" autoFocus value={newRiderName} onChange={(e) => setNewRiderName(e.target.value)} placeholder="Rider name" className="h-11 min-w-0 flex-1 rounded-lg border border-border px-3 text-sm" /><button type="submit" disabled={saving || !online} className="min-h-11 rounded-lg bg-primary px-3 text-xs font-semibold text-white disabled:opacity-50">Save</button></form>}{!online && addRiderOpen && <p className="mt-1 text-xs text-error">Connect to add riders.</p>}</div><div><label htmlFor="dispatch-date" className="mb-2 block text-sm font-semibold">Date</label><input id="dispatch-date" type="date" value={date} onChange={(e) => setDate(e.target.value)} required className="h-12 w-full rounded-xl border border-border px-3" /></div></div>
+        <div className="grid gap-4 sm:grid-cols-2"><div><div className="mb-2 flex items-center justify-between gap-2"><label htmlFor="dispatch-rider" className="block text-sm font-semibold">Rider <span className="text-error">*</span></label><button type="button" onClick={() => { setAddRiderOpen((open) => !open); dismissError(); }} className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface"><Plus size={16} />Add rider</button></div><select id="dispatch-rider" value={riderId} onChange={(e) => { setRiderId(e.target.value); setReturnMovementId(""); }} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose rider</option>{riders.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}</select>{addRiderOpen && <form onSubmit={addRiderInline} className="mt-2 flex gap-2"><label htmlFor="dispatch-new-rider" className="sr-only">New rider name</label><input id="dispatch-new-rider" autoFocus value={newRiderName} onChange={(e) => setNewRiderName(e.target.value)} placeholder="Rider name" className="h-11 min-w-0 flex-1 rounded-lg border border-border px-3 text-sm" /><button type="submit" disabled={saving || !online} title={!online ? "Connect to the internet to add a rider." : saving ? "Saving rider�" : undefined} className="min-h-11 rounded-lg bg-primary px-3 text-xs font-semibold text-white disabled:opacity-50">Save</button></form>}{!online && addRiderOpen && <p className="mt-1 text-xs text-error">You’re offline. Try again when you’re back online.</p>}</div><div><label htmlFor="dispatch-date" className="mb-2 block text-sm font-semibold">Date</label><input id="dispatch-date" type="date" value={date} onChange={(e) => setDate(e.target.value)} required className="h-12 w-full rounded-xl border border-border px-3" /></div></div>
         {mode === "out" ? <>
-          <div className="space-y-4">{lines.map((line, index) => { const clientItems = items.filter((item) => item.clientId === line.clientId); const item = items.find((x) => x.id === line.itemId); const overlay = item ? movements.filter((m) => m.itemId === item.id && m.syncStatus !== "synced").reduce((sum, m) => sum + (m.type === "in" || m.type === "return" ? m.qty : m.type === "out" ? -m.qty : m.qty), 0) : 0; return <section key={line.id} className="rounded-xl border border-border bg-slate-50 p-4"><div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-semibold text-foreground">Product line {index + 1}</h2>{lines.length > 1 && <button type="button" aria-label={`Remove line ${index + 1}`} onClick={() => setLines((prev) => prev.filter((x) => x.id !== line.id))} className="flex size-11 items-center justify-center rounded-lg text-muted hover:bg-white hover:text-error"><Trash2 size={17} /></button>}</div><div className="grid gap-3 sm:grid-cols-2"><div><label className="mb-1.5 block text-xs font-semibold">Client</label><select value={line.clientId} onChange={(e) => changeLine(line.id, "clientId", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="">Choose client</option>{clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div><div><label className="mb-1.5 block text-xs font-semibold">Product</label><select value={line.itemId} onChange={(e) => changeLine(line.id, "itemId", e.target.value)} required disabled={!line.clientId} className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="">Choose product</option>{clientItems.map((i) => <option key={i.id} value={i.id}>{i.name} · {i.onHand} {i.unit}</option>)}</select>{item && <p className="mt-1 text-xs text-muted">{fmt(item.onHand + overlay)} {item.unit} on hand</p>}</div><div><label className="mb-1.5 block text-xs font-semibold">Quantity going out</label><input type="number" min="1" step="1" inputMode="numeric" value={line.qty} onChange={(e) => changeLine(line.id, "qty", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div><div><label className="mb-1.5 block text-xs font-semibold">Amount (₦) · enter manually</label><input type="number" min="0" step="0.01" inputMode="decimal" value={line.amount} onChange={(e) => changeLine(line.id, "amount", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div><div><label className="mb-1.5 block text-xs font-semibold">Where it is going</label><input list={`dest-${line.id}`} value={line.destination} onChange={(e) => changeLine(line.id, "destination", e.target.value)} placeholder="Destination or recipient" className="h-12 w-full rounded-xl border border-border bg-white px-3" /><datalist id={`dest-${line.id}`}>{destinations.map((d) => <option key={d} value={d} />)}</datalist></div><div><label className="mb-1.5 block text-xs font-semibold">Waybill / reference · optional</label><input value={line.reference} onChange={(e) => changeLine(line.id, "reference", e.target.value)} className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div></div></section>; })}</div>
-          <button type="button" onClick={() => setLines((prev) => [...prev, newLine()])} className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface"><Plus size={17} /> Add product line</button>
+          <div className="space-y-4">{lines.map((line, index) => { const clientItems = items.filter((item) => item.clientId === line.clientId); const item = items.find((x) => x.id === line.itemId); const overlay = item ? movements.filter((m) => m.itemId === item.id && m.syncStatus !== "synced").reduce((sum, m) => sum + (m.type === "in" || m.type === "return" ? m.qty : m.type === "out" ? -m.qty : m.qty), 0) : 0; return <section key={line.id} className="rounded-xl border border-border bg-slate-50 p-4"><div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-semibold text-foreground">Product {index + 1}</h2>{lines.length > 1 && <button type="button" aria-label={`Remove line ${index + 1}`} onClick={() => setLines((prev) => prev.filter((x) => x.id !== line.id))} className="flex size-11 items-center justify-center rounded-lg text-muted hover:bg-white hover:text-error"><Trash2 size={17} /></button>}</div><div className="grid gap-3 sm:grid-cols-2"><div><label className="mb-1.5 block text-xs font-semibold">Client</label><select id={`dispatch-line-${line.id}-client`} aria-label={`Client for line ${index+1}`} value={line.clientId} onChange={(e) => changeLine(line.id, "clientId", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose client</option>{clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></div><div><label className="mb-1.5 block text-xs font-semibold">Product</label><select id={`dispatch-line-${line.id}-item`} aria-label={`Product for line ${index+1}`} value={line.itemId} onChange={(e) => changeLine(line.id, "itemId", e.target.value)} required disabled={!line.clientId} className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose product</option>{clientItems.map((i) => <option key={i.id} value={i.id}>{i.name} · {i.onHand} {i.unit}</option>)}</select>{item && <p className="mt-1 text-xs text-muted">{fmt(item.onHand + overlay)} {item.unit} on hand</p>}</div><div><label className="mb-1.5 block text-xs font-semibold">Quantity going out</label><input id={`dispatch-line-${line.id}-qty`} aria-label={`Quantity for line ${index+1}`} type="number" min="1" step="1" inputMode="numeric" value={line.qty} onChange={(e) => changeLine(line.id, "qty", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div><div><label className="mb-1.5 block text-xs font-semibold">Amount (₦) · enter manually</label><input id={`dispatch-line-${line.id}-amount`} aria-label={`Amount for line ${index+1}`} type="number" min="0" step="0.01" inputMode="decimal" value={line.amount} onChange={(e) => changeLine(line.id, "amount", e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div><div><label className="mb-1.5 block text-xs font-semibold">Where it is going</label><input list={`dest-${line.id}`} value={line.destination} onChange={(e) => changeLine(line.id, "destination", e.target.value)} placeholder="Destination or recipient" className="h-12 w-full rounded-xl border border-border bg-white px-3" /><datalist id={`dest-${line.id}`}>{destinations.map((d) => <option key={d} value={d} />)}</datalist></div><div><label className="mb-1.5 block text-xs font-semibold">Waybill / reference · optional</label><input value={line.reference} onChange={(e) => changeLine(line.id, "reference", e.target.value)} className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div></div></section>; })}</div>
+          <button type="button" onClick={() => setLines((prev) => [...prev, newLine()])} className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface"><Plus size={17} /> Add another product</button>
           <div className="rounded-xl bg-surface px-4 py-3 text-sm"><p className="font-semibold text-primary-dark">Run totals (entered amounts)</p>{lines.map((l) => { const item = items.find((i) => i.id === l.itemId); return item ? <p key={l.id} className="mt-1 text-muted">{item.name}: {l.qty || 0} {item.unit} · ₦{Number(l.amount || 0).toLocaleString()}</p> : null; })}<p className="mt-2 font-semibold text-foreground">Total: ₦{lines.reduce((sum, l) => sum + (Number(l.amount) || 0), 0).toLocaleString()}</p></div>
-        </> : <><div><label htmlFor="outstanding-item" className="mb-2 block text-sm font-semibold">Outstanding item from this rider</label><select id="outstanding-item" value={returnMovementId} onChange={(e) => setReturnMovementId(e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="">Choose what the rider is returning</option>{outstanding.map((m) => { const item = items.find((i) => i.id === m.itemId); return <option key={m.id} value={m.id}>{item?.name ?? "Item"} · {balanceFor(m)} {item?.unit ?? "units"} still out · {m.destination ?? "No destination"}</option>; })}</select>{outstanding.length === 0 && riderId && <p className="mt-2 text-sm text-muted">{waitingOutSync ? "This rider’s dispatch is waiting to sync. A return can be recorded after the dispatch is confirmed in the workspace." : "This rider has no outstanding dispatches to return."}</p>}</div>{selectedOut && selectedOutItem && <div className="rounded-xl border border-border bg-surface p-4"><p className="text-sm font-semibold">{selectedOutItem.name} · {returnRemaining} {selectedOutItem.unit} still with rider</p><label htmlFor="return-qty" className="mb-2 mt-3 block text-sm font-semibold">Quantity returned</label><input id="return-qty" type="number" min="1" max={returnRemaining} step="1" inputMode="numeric" value={returnQty} onChange={(e) => setReturnQty(e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div>}</>}
-        <button type="submit" disabled={saving || loading || !workspaceId || !riderId} className={`flex min-h-[54px] w-full items-center justify-center gap-2 rounded-xl px-5 text-base font-semibold text-white disabled:bg-slate-300 sm:w-auto sm:min-w-64 ${mode === "out" ? "bg-slate-700 hover:bg-slate-800" : "bg-primary-dark hover:bg-primary"}`}>{saving ? <LoaderCircle size={18} className="animate-spin" /> : <Check size={18} />}{saving ? "Saving…" : mode === "out" ? "Save dispatch" : "Save return"}</button>
+        </> : <><div><label htmlFor="outstanding-item" className="mb-2 block text-sm font-semibold">Outstanding item from this rider</label><select id="outstanding-item" value={returnMovementId} onChange={(e) => setReturnMovementId(e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3"><option value="" disabled>Choose what the rider is returning</option>{outstanding.map((m) => { const item = items.find((i) => i.id === m.itemId); return <option key={m.id} value={m.id}>{item?.name ?? "Item"} · {balanceFor(m)} {item?.unit ?? "units"} still out · {m.destination ?? "No destination"}</option>; })}</select>{outstanding.length === 0 && riderId && <p className="mt-2 text-sm text-muted">{waitingOutSync ? "This rider’s dispatch is waiting to upload. Try again after it uploads." : "This rider has nothing out right now. Returns can only be recorded for goods that went out."}</p>}</div>{selectedOut && selectedOutItem && <div className="rounded-xl border border-border bg-surface p-4"><p className="text-sm font-semibold">{selectedOutItem.name} · {returnRemaining} {selectedOutItem.unit} still with rider</p><label htmlFor="return-qty" className="mb-2 mt-3 block text-sm font-semibold">Quantity returned</label><input id="return-qty" type="number" min="1" max={returnRemaining} step="1" inputMode="numeric" value={returnQty} onChange={(e) => setReturnQty(e.target.value)} required className="h-12 w-full rounded-xl border border-border bg-white px-3" /></div>}</>}
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center"><button type="submit" disabled={saving || Boolean(saveDisabledReason)} title={saveDisabledReason || undefined} className={`flex min-h-[54px] w-full items-center justify-center gap-2 rounded-xl px-5 text-base font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 sm:w-auto sm:min-w-64 ${mode === "out" ? "bg-slate-700 hover:bg-slate-800" : "bg-primary-dark hover:bg-primary"}`}>{saving ? <LoaderCircle size={18} className="animate-spin" /> : <Check size={18} />}{saving ? "Saving…" : mode === "out" ? "Save dispatch" : "Save return"}</button><button type="button" onClick={clearCurrentForm} disabled={saving} className="min-h-11 rounded-xl border border-border px-4 text-sm font-semibold text-muted hover:bg-surface disabled:opacity-50">Clear form</button>{message && <ActionFeedback kind={messageKind} message={message} onDismiss={dismissMessage} />}</div>{saveDisabledReason && <p className="text-xs text-muted">{saveDisabledReason}</p>}
       </form>
-      <p className="mt-4 text-center text-xs text-muted">Dispatch is saved on this device first and syncs when connected.</p>
+
     </>}
   </div>;
 }

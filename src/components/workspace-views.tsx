@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { Fragment, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
-  AlertCircle,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
@@ -18,6 +17,8 @@ import {
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedClient, type CachedItem, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements } from "@/lib/movement-sync";
+import { ActionFeedback } from "@/components/action-feedback";
+import { playActionFeedback } from "@/lib/action-feedback";
 import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation";
 import { ExportButtons } from "@/components/export-buttons";
 import type { ExportColumn, ExportGroup, ExportRow } from "@/lib/export-types";
@@ -66,9 +67,9 @@ function signedQty(movement: Pick<MovementRow, "type" | "qty">) {
 }
 
 function movementLabel(type: MovementType) {
-  if (type === "in") return "Stock In";
-  if (type === "out") return "Stock Out";
-  if (type === "return") return "Return";
+  if (type === "in") return "Received";
+  if (type === "out") return "Out";
+  if (type === "return") return "Returned";
   return "Adjustment";
 }
 
@@ -86,6 +87,8 @@ function useInventorySnapshot() {
   const [online, setOnline] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [errorDetail, setErrorDetail] = useState("");
+  const dismissError = useCallback(() => { setError(""); setErrorDetail(""); }, []);
 
   const refreshLocal = useCallback(async (workspaceOverride?: string) => {
     const [storedWorkspace, storedUser] = await Promise.all([
@@ -113,7 +116,7 @@ function useInventorySnapshot() {
     const { data: member, error: memberError } = await supabase.from("members")
       .select("workspace_id").eq("user_id", session.user.id).limit(1).maybeSingle();
     if (memberError) throw memberError;
-    if (!member) throw new Error("Your account is not linked to a workspace.");
+    if (!member) throw new Error("Your account is not linked to a business.");
     const currentWorkspace = member.workspace_id as string;
 
     const interrupted = await inventoryDb.movements.where("workspaceId").equals(currentWorkspace)
@@ -121,10 +124,8 @@ function useInventorySnapshot() {
     for (const movement of interrupted) {
       await inventoryDb.movements.update(movement.id, { syncStatus: "pending" });
     }
-    let queueSyncMessage = "";
-    await syncPendingMovements(supabase, { workspaceId: currentWorkspace, userId: session.user.id }, (message) => {
-      queueSyncMessage = message ?? "";
-    });
+    const queueSyncResult = await syncPendingMovements(supabase, { workspaceId: currentWorkspace, userId: session.user.id }, () => {});
+    setErrorDetail(queueSyncResult.errors[0] ?? "");
 
     const queuedLocal = await inventoryDb.movements.where("workspaceId").equals(currentWorkspace)
       .filter((movement) => movement.syncStatus !== "synced").toArray();
@@ -135,14 +136,16 @@ function useInventorySnapshot() {
       confirmedIds = (confirmed ?? []).map((row) => row.id as string);
     }
 
-    const [clientResult, itemResult, levelsResult] = await Promise.all([
+    const [clientResult, itemResult, levelsResult, riderResult] = await Promise.all([
       supabase.from("clients").select("id,workspace_id,name").eq("workspace_id", currentWorkspace).order("name"),
       supabase.from("items").select("id,workspace_id,client_id,name,sku,unit,reorder_level").eq("workspace_id", currentWorkspace).order("name"),
       supabase.from("stock_levels").select("item_id,on_hand").eq("workspace_id", currentWorkspace),
+      supabase.from("riders").select("id,workspace_id,name,active").eq("workspace_id", currentWorkspace),
     ]);
     if (clientResult.error) throw clientResult.error;
     if (itemResult.error) throw itemResult.error;
     if (levelsResult.error) throw levelsResult.error;
+    if (riderResult.error) throw riderResult.error;
     const levels = new Map(levelsResult.data.map((row) => [row.item_id, Number(row.on_hand)]));
     const nextClients: CachedClient[] = clientResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name }));
     const nextItems: CachedItem[] = itemResult.data.map((row) => ({
@@ -155,12 +158,15 @@ function useInventorySnapshot() {
       reorderLevel: Number(row.reorder_level),
       onHand: levels.get(row.id) ?? 0,
     }));
+    const nextRiders = riderResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name, active: row.active }));
 
-    await inventoryDb.transaction("rw", inventoryDb.clients, inventoryDb.items, inventoryDb.movements, inventoryDb.settings, async () => {
+    await inventoryDb.transaction("rw", inventoryDb.clients, inventoryDb.items, inventoryDb.riders, inventoryDb.movements, inventoryDb.settings, async () => {
       await inventoryDb.clients.where("workspaceId").equals(currentWorkspace).delete();
       await inventoryDb.items.where("workspaceId").equals(currentWorkspace).delete();
+      await inventoryDb.riders.where("workspaceId").equals(currentWorkspace).delete();
       await inventoryDb.clients.bulkPut(nextClients);
       await inventoryDb.items.bulkPut(nextItems);
+      await inventoryDb.riders.bulkPut(nextRiders);
       await inventoryDb.settings.bulkPut([
         { key: "workspaceId", value: currentWorkspace },
         { key: "userId", value: session.user.id },
@@ -176,7 +182,8 @@ function useInventorySnapshot() {
     await refreshLocal(currentWorkspace);
     setUserId(session.user.id);
     setOnline(true);
-    setError(queueSyncMessage || "");
+    setError(queueSyncResult.failed ? "Couldn't upload, tap to try again." : "");
+    if (!queueSyncResult.failed) setErrorDetail("");
   }, [refreshLocal, supabase]);
 
   useEffect(() => {
@@ -187,9 +194,9 @@ function useInventorySnapshot() {
         await refreshLocal();
         const cachedWorkspace = await inventoryDb.settings.get("workspaceId");
         if (navigator.onLine) await refreshOnline();
-        else if (!cachedWorkspace) setError("Connect once to load workspace data for offline use.");
-      } catch {
-        if (alive) setError(navigator.onLine ? "Could not refresh workspace data. Showing saved data." : "Showing saved data from this device.");
+        else if (!cachedWorkspace) setError("Connect once to load your saved inventory for offline use.");
+      } catch (error) {
+        if (alive) { setError(navigator.onLine ? "Couldn't load the latest data. Showing saved data from this phone." : "Showing saved data from this phone."); setErrorDetail(error instanceof Error ? error.message : String(error)); }
       } finally {
         if (alive) setLoading(false);
       }
@@ -200,12 +207,12 @@ function useInventorySnapshot() {
         return;
       }
       setOnline(true);
-      void refreshOnline().catch(() => setError("Could not refresh workspace data. Showing saved data."));
+      void refreshOnline().catch((error) => { setError("Couldn't load the latest data. Showing saved data from this phone."); setErrorDetail(error instanceof Error ? error.message : String(error)); });
     };
     const handleOffline = () => setOnline(false);
     const handleLocalUpdate = () => {
       void refreshLocal();
-      if (navigator.onLine) void refreshOnline().catch(() => setError("Could not refresh shared workspace data. Check the sync status before retrying the action."));
+      if (navigator.onLine) void refreshOnline().catch((error) => { setError("Couldn't load the latest data. Try again."); setErrorDetail(error instanceof Error ? error.message : String(error)); });
     };
     void load();
     window.addEventListener("online", handleOnline);
@@ -225,7 +232,7 @@ function useInventorySnapshot() {
   useEffect(() => {
     if (!online || !hasPendingMovements) return;
     const retryTimer = window.setInterval(() => {
-      void refreshOnline().catch(() => setError("Could not sync saved movements yet. They remain saved on this device and will retry."));
+      void refreshOnline().catch((error) => { setError("Couldn't upload, tap to try again."); setErrorDetail(error instanceof Error ? error.message : String(error)); });
     }, 30_000);
     return () => window.clearInterval(retryTimer);
   }, [hasPendingMovements, online, refreshOnline]);
@@ -239,13 +246,13 @@ function useInventorySnapshot() {
     return items.map((item) => ({ ...item, onHand: item.onHand + (localDelta.get(item.id) ?? 0) }));
   }, [items, movements]);
 
-  return { supabase, clients, items: visibleItems, movements, workspaceId, userId, online, loading, error, refreshLocal };
+  return { supabase, clients, items: visibleItems, movements, workspaceId, userId, online, loading, error, errorDetail, dismissError, refreshLocal, refreshOnline };
 }
 
 export function WorkspaceViews({ section }: { section: Section }) {
   const data = useInventorySnapshot();
-  if (data.loading && !data.workspaceId) return <div role="status" aria-label="Loading workspace inventory" aria-busy="true" className="min-h-[50vh] animate-pulse space-y-6">
-    <span className="sr-only">Loading workspace inventory...</span>
+  if (data.loading && !data.workspaceId) return <div role="status" aria-label="Loading your inventory" aria-busy="true" className="min-h-[50vh] animate-pulse space-y-6">
+    <span className="sr-only">Loading your inventory...</span>
     <div><div className="h-3 w-28 rounded bg-slate-200" /><div className="mt-3 h-8 w-56 rounded bg-slate-200" /><div className="mt-2 h-4 w-72 max-w-full rounded bg-slate-100" /></div>
     <div className="grid gap-4 sm:grid-cols-3">{[0, 1, 2].map((item) => <div key={item} className="h-32 rounded-2xl border border-border bg-white p-5"><div className="h-3 w-24 rounded bg-slate-100" /><div className="mt-5 h-7 w-16 rounded bg-slate-200" /><div className="mt-3 h-3 w-32 rounded bg-slate-100" /></div>)}</div>
     <div className="grid gap-5 xl:grid-cols-2">{[0, 1].map((item) => <div key={item} className="h-64 rounded-2xl border border-border bg-white p-5"><div className="h-4 w-28 rounded bg-slate-200" /><div className="mt-2 h-3 w-40 rounded bg-slate-100" /><div className="mt-7 space-y-4">{[0, 1, 2].map((row) => <div key={row} className="h-10 rounded-lg bg-slate-100" />)}</div></div>)}</div>
@@ -274,6 +281,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const [todayRows, setTodayRows] = useState<MovementRow[]>([]);
   const [recentRows, setRecentRows] = useState<MovementRow[]>([]);
   const [metricError, setMetricError] = useState("");
+  const [metricErrorDetail, setMetricErrorDetail] = useState("");
   const today = new Date();
   const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(today);
   const byItem = new Map(data.items.map((item) => [item.id, item]));
@@ -282,7 +290,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const combinedToday = [...todayRows, ...localToday.filter((row) => !todayRows.some((serverRow) => serverRow.id === row.id))];
   const received = combinedToday.filter((row) => row.type === "in").reduce((sum, row) => sum + row.qty, 0);
   const dispatched = combinedToday.filter((row) => row.type === "out").reduce((sum, row) => sum + row.qty, 0);
-  const totalOnHand = data.items.reduce((sum, item) => sum + item.onHand, 0);
+  const returnedToday = combinedToday.filter((row) => row.type === "return").reduce((sum, row) => sum + row.qty, 0);
+  const totalsByUnit = [...data.items.reduce((totals, item) => totals.set(item.unit, (totals.get(item.unit) ?? 0) + item.onHand), new Map<string, number>())];
   const lowStock = data.items.filter((item) => item.onHand <= item.reorderLevel).sort((a, b) => a.onHand - b.onHand);
   const shownRecent = [...recentRows, ...data.movements.filter((row) => !data.online || row.syncStatus !== "synced")]
     .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
@@ -301,7 +310,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           const collected: Record<string, unknown>[] = [];
           for (let offset = 0; ; offset += 1000) {
             const result = await data.supabase.from("movements")
-              .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+              .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
               .eq("workspace_id", data.workspaceId).gte("created_at", todayStart.toISOString()).lt("created_at", tomorrow.toISOString())
               .order("created_at", { ascending: false }).range(offset, offset + 999);
             if (result.error) throw result.error;
@@ -312,7 +321,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
         };
         const [dayRows, recentResult] = await Promise.all([
           loadToday(),
-          data.supabase.from("movements").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+          data.supabase.from("movements").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
             .eq("workspace_id", data.workspaceId).order("created_at", { ascending: false }).limit(5),
         ]);
         if (recentResult.error) throw recentResult.error;
@@ -320,6 +329,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           id: String(row.id), workspaceId: String(row.workspace_id), itemId: String(row.item_id), userId: String(row.user_id),
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference as string | null,
           destination: row.destination as string | null, note: row.note as string | null, createdAt: String(row.created_at),
+          riderId: row.rider_id as string | null,
           deviceTime: row.device_time as string | null, syncStatus: "synced", includedInBase: true,
         });
         if (alive) {
@@ -327,8 +337,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           setRecentRows(recentResult.data.map((row) => toRow(row)));
           setMetricError("");
         }
-      } catch {
-        if (alive) setMetricError("Daily totals are based on movements saved on this device while offline.");
+      } catch (error) {
+        if (alive) { setMetricError("Couldn’t load today’s movements. Showing saved entries from this phone."); setMetricErrorDetail(error instanceof Error ? error.message : String(error)); }
       }
     };
     void load();
@@ -337,12 +347,12 @@ function HomeDashboard({ data }: { data: InventoryData }) {
 
   return <>
     <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
-    <section className="mt-5 grid gap-3 sm:grid-cols-3"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800">Dispatch goods</Link><Link href="/receive" className="flex min-h-14 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Receive goods</Link><Link href="/expenses" className="flex min-h-14 items-center justify-center rounded-xl border border-border bg-white px-4 text-sm font-semibold text-primary hover:bg-surface">Add expense</Link></section>
-    {(data.error || metricError) && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{data.error || metricError}</p>}
+    <section className="mt-5 grid gap-3 sm:grid-cols-2"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800">Dispatch goods</Link><Link href="/receive" className="flex min-h-14 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Receive goods</Link></section>
+    {(data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel={data.error || metricError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : () => window.dispatchEvent(new Event("sj-inventory-updated"))} /></div>}
     <div className="mt-7 grid gap-4 sm:grid-cols-3">
-      <StatCard label="Today in" value={formatQuantity(received)} detail="Units received today" icon={ArrowDownToLine} />
-      <StatCard label="Today out" value={formatQuantity(dispatched)} detail="Units dispatched today" icon={ArrowUpFromLine} tone="slate" />
-      <StatCard label="Total on hand" value={formatQuantity(totalOnHand)} detail={`Across ${data.items.length} inventory items`} icon={Boxes} />
+      <StatCard label="Total on hand" value={totalsByUnit.map(([unit, total]) => `${formatQuantity(total)} ${unit}`).join(" · ") || "0"} detail={`${data.clients.length} ${data.clients.length === 1 ? "client" : "clients"}`} icon={Boxes} />
+      <StatCard label="Today received" value={formatQuantity(received)} detail="Units received today" icon={ArrowDownToLine} />
+      <StatCard label="Today sent out / returned" value={`${formatQuantity(dispatched)} / ${formatQuantity(returnedToday)}`} detail="Today, in movement quantities" icon={ArrowUpFromLine} tone="slate" />
     </div>
 
     <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.9fr)]">
@@ -360,7 +370,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           const item = byItem.get(movement.itemId);
           const client = item ? byClient.get(item.clientId) : undefined;
           const impact = signedQty(movement);
-          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{item?.name ?? "Item"} · {new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(movement.createdAt))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
+          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{item?.name ?? "Item"} · {movementLabel(movement.type)} · {item?.unit ?? ""} · {movement.riderId ? "Rider" : ""} · {new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(movement.deviceTime ?? movement.createdAt))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
         })}</ul> : <div className="px-6 py-9 text-center"><p className="text-sm text-muted">No movements recorded yet.</p><Link href="/record" className="mt-3 inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Record your first movement</Link></div>}
       </section>
     </div>
@@ -408,6 +418,7 @@ function DailyReports({ data }: { data: InventoryData }) {
   const [rows, setRows] = useState<DailyRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [reportError, setReportError] = useState("");
+  const [reportErrorDetail, setReportErrorDetail] = useState("");
   const [requestKey, setRequestKey] = useState(0);
 
   useEffect(() => {
@@ -416,11 +427,12 @@ function DailyReports({ data }: { data: InventoryData }) {
       if (!data.workspaceId) return;
       if (!data.online) {
         setRows([]);
-        setReportError("Connect to load a daily closing report from Supabase.");
+        setReportError("Connect to load this report.");
         return;
       }
       setLoading(true);
       setReportError("");
+      setReportErrorDetail("");
       try {
         const allRows: DailyRow[] = [];
         for (let offset = 0; ; offset += 1000) {
@@ -448,10 +460,11 @@ function DailyReports({ data }: { data: InventoryData }) {
           if (result.data.length < 1000) break;
         }
         if (alive) setRows(allRows);
-      } catch {
+      } catch (error) {
         if (alive) {
           setRows([]);
-          setReportError("Could not load the daily closing view. Check your connection and try again.");
+          setReportError("Couldn't load this report. Check your connection and try again.");
+          setReportErrorDetail(error instanceof Error ? error.message : String(error));
         }
       } finally {
         if (alive) setLoading(false);
@@ -467,7 +480,7 @@ function DailyReports({ data }: { data: InventoryData }) {
 
   return <>
     <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><p className="text-sm font-medium text-primary">Reports</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">End-of-day summary</h1><p className="mt-1.5 text-sm text-muted">See opening stock, what came in, what went out, and what remains.</p></div><ExportButtons title="Daily closing report" subtitle={`Date: ${date}`} filename={filename} columns={reportColumns} groups={groups} disabled={loading || Boolean(reportError)} /></div>
-    {data.error && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{data.error}</p>}
+    {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
     <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
       <div className="grid gap-3 sm:grid-cols-[220px_minmax(220px,1fr)_auto] sm:items-end">
         <div><label htmlFor="report-date" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Report date</label><input id="report-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} className="h-12 w-full rounded-xl border border-border px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
@@ -475,7 +488,7 @@ function DailyReports({ data }: { data: InventoryData }) {
         <button type="button" onClick={() => setRequestKey((key) => key + 1)} disabled={loading} className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface disabled:opacity-60">{loading ? <LoaderCircle size={16} className="animate-spin" /> : <Search size={16} />} Refresh</button>
       </div>
     </section>
-    {reportError && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{reportError}</p>}
+    {reportError && <div className="mt-5"><ActionFeedback kind="error" message={reportError} details={reportErrorDetail || undefined} onDismiss={() => { setReportError(""); setReportErrorDetail(""); }} actionLabel={data.online ? "Try again" : undefined} onAction={data.online ? () => setRequestKey((key) => key + 1) : undefined} /></div>}
     <div className="mt-5 space-y-5">
       {groups.map((group) => {
         const clientRows = rows.filter((row) => row.clientName === group.name);
@@ -508,6 +521,8 @@ function StockBrowser({ data }: { data: InventoryData }) {
   const [levelDraft, setLevelDraft] = useState("");
   const [levelSaving, setLevelSaving] = useState(false);
   const [levelError, setLevelError] = useState("");
+  const [levelErrorDetail, setLevelErrorDetail] = useState("");
+  const [levelErrorFieldId, setLevelErrorFieldId] = useState<string | undefined>();
   const [levelMessage, setLevelMessage] = useState("");
   const clientById = new Map(data.clients.map((client) => [client.id, client]));
   const filtered = data.items.filter((item) => {
@@ -521,25 +536,29 @@ function StockBrowser({ data }: { data: InventoryData }) {
   async function saveItemDetails(item: CachedItem) {
     const name = itemNameDraft.trim();
     if (!name) {
-      setLevelError("Enter an item name.");
+      setLevelError("Enter a product name."); setLevelErrorFieldId(`item-name-${item.id}`);
       return;
     }
     const unitError = validateUnitLabel(unitDraft);
     if (unitError) {
       setUnitEditorError(unitError);
+      setLevelError(unitError);
+      setLevelErrorFieldId(`item-unit-${item.id}`);
       return;
     }
     const level = Number(levelDraft);
     if (levelDraft.trim() === "" || !Number.isInteger(level) || level < 0) {
-      setLevelError("Enter a whole number of zero or more.");
+      setLevelError("Enter a whole number of zero or more."); setLevelErrorFieldId(`reorder-level-${item.id}`);
       return;
     }
     if (!data.online || !navigator.onLine) {
-      setLevelError("Connect to the internet to save this low-stock alert.");
+      setLevelError("You’re offline. Try again when you’re back online.");
       return;
     }
     setLevelSaving(true);
     setLevelError("");
+    setLevelErrorDetail("");
+    setLevelErrorFieldId(undefined);
     setUnitEditorError("");
     setLevelMessage("");
     try {
@@ -553,9 +572,11 @@ function StockBrowser({ data }: { data: InventoryData }) {
       await inventoryDb.items.update(item.id, { name, unit: unitDraft.trim(), reorderLevel: level });
       await data.refreshLocal(data.workspaceId);
       setEditingItemId("");
-      setLevelMessage(`Saved item details for ${name}. Stock quantities and movement records were not changed.`);
+      setLevelMessage(`Saved changes to ${name}. Stock quantities were not changed.`);
+      playActionFeedback();
     } catch (error) {
-      setLevelError(error instanceof Error ? error.message : "Could not save this item.");
+      setLevelError("Couldn't save this product. Check the details and try again.");
+      setLevelErrorDetail(error instanceof Error ? error.message : String(error));
     } finally {
       setLevelSaving(false);
     }
@@ -593,17 +614,17 @@ function StockBrowser({ data }: { data: InventoryData }) {
         </div>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <button type="submit" disabled={levelSaving} className="min-h-10 rounded-lg bg-primary px-4 text-xs font-semibold text-white hover:bg-primary-dark disabled:opacity-60">{levelSaving ? "Saving..." : "Save item"}</button>
+        <button type="submit" disabled={levelSaving} title={levelSaving ? "Saving changes�" : undefined} className="min-h-10 rounded-lg bg-primary px-4 text-xs font-semibold text-white hover:bg-primary-dark disabled:opacity-60">{levelSaving ? "Saving..." : "Save item"}</button>
         <button type="button" onClick={() => setEditingItemId("")} disabled={levelSaving} className="min-h-10 rounded-lg px-3 text-xs font-semibold text-muted hover:bg-white">Cancel</button>
       </div>
-      {levelError && <p role="alert" className="mt-2 text-xs text-error">{levelError}</p>}
+      {levelError && <div className="mt-2"><ActionFeedback kind="error" message={levelError} details={levelErrorDetail || undefined} fieldId={levelErrorFieldId} onDismiss={() => { setLevelError(""); setLevelErrorDetail(""); setLevelErrorFieldId(undefined); }} /></div>}
     </form>;
   }
 
   return <>
     <div><p className="text-sm font-medium text-primary">Inventory</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Stock</h1><p className="mt-1.5 text-sm text-muted">{stockAsOf} · {filtered.length} {filtered.length === 1 ? "item" : "items"} across {clientCount} {clientCount === 1 ? "client" : "clients"}</p></div>
     <div className="mt-5 flex flex-col gap-3 sm:flex-row"><Link href="/receive" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowDownToLine size={18} /> Receive goods</Link><Link href="/record" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-slate-700 px-5 text-sm font-semibold text-white hover:bg-slate-800"><ArrowUpFromLine size={18} /> Dispatch goods</Link></div>
-    {data.error && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{data.error}</p>}
+    {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
     <section className="mt-5 flex flex-col gap-3 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5 md:flex-row md:items-center">
       <div className="relative min-w-0 md:flex-1"><Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search items..." aria-label="Search items" className="h-12 w-full rounded-xl border border-border pl-11 pr-4 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
       <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:-mx-5 sm:px-5 md:mx-0 md:max-w-[62%] md:px-0" aria-label="Filter stock by client">
@@ -611,7 +632,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
         {data.clients.map((client) => <button key={client.id} type="button" aria-pressed={clientFilter === client.id} onClick={() => setClientFilter(client.id)} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${clientFilter === client.id ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>{client.name}</button>)}
       </div>
     </section>
-    {levelMessage && <p role="status" className="mt-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-primary-dark">{levelMessage}</p>}
+    {levelMessage && <div className="mt-4"><ActionFeedback kind="success" message={levelMessage} onDismiss={() => setLevelMessage("")} /></div>}
     {filtered.length > 0 && <section className="mt-4 overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
       <div className="hidden md:block overflow-x-auto">
         <table className="w-full min-w-[680px] border-collapse text-left">
@@ -669,12 +690,16 @@ function MovementHistory({ data }: { data: InventoryData }) {
   const [hasMore, setHasMore] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [historyError, setHistoryError] = useState("");
+  const [historyErrorDetail, setHistoryErrorDetail] = useState("");
   const [correcting, setCorrecting] = useState<MovementRow | null>(null);
   const [adjustQty, setAdjustQty] = useState("");
   const [reason, setReason] = useState("");
   const [correctingBusy, setCorrectingBusy] = useState(false);
   const [correctError, setCorrectError] = useState("");
+  const [correctErrorDetail, setCorrectErrorDetail] = useState("");
+  const [correctErrorFieldId, setCorrectErrorFieldId] = useState<string | undefined>();
   const [correctMessage, setCorrectMessage] = useState("");
+  const [correctMessageKind, setCorrectMessageKind] = useState<"success" | "offline">("success");
   const [queueCount, setQueueCount] = useState(0);
   const itemById = new Map(data.items.map((item) => [item.id, item]));
   const clientById = new Map(data.clients.map((client) => [client.id, client]));
@@ -694,13 +719,14 @@ function MovementHistory({ data }: { data: InventoryData }) {
     const load = async () => {
       setFetching(true);
       setHistoryError("");
+      setHistoryErrorDetail("");
       if (page === 0) setRows([]);
       try {
         let fetched: MovementRow[] = [];
         let nextHasMore = false;
         if (data.online && data.workspaceId) {
           let query = data.supabase.from("movements")
-            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
             .eq("workspace_id", data.workspaceId)
             .order("created_at", { ascending: false })
             .range(page * 100, page * 100 + 99);
@@ -713,7 +739,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           fetched = remote.map((row) => ({
             id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
             type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
-            note: row.note, createdAt: row.created_at, deviceTime: row.device_time, syncStatus: "synced", includedInBase: true,
+            note: row.note, createdAt: row.created_at, deviceTime: row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
           }));
           nextHasMore = remote.length === 100;
           await inventoryDb.movements.bulkPut(fetched as LocalMovement[]);
@@ -735,9 +761,10 @@ function MovementHistory({ data }: { data: InventoryData }) {
           setHasMore(nextHasMore);
           setQueueCount(queued.filter((row) => row.syncStatus !== "synced").length);
         }
-      } catch {
+      } catch (error) {
         if (active) {
-          setHistoryError("Could not load the latest history. Showing movements saved on this device.");
+          setHistoryError("Couldn’t load the latest history. Showing saved entries from this phone.");
+          setHistoryErrorDetail(error instanceof Error ? error.message : String(error));
           setRows([...data.movements].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
           setHasMore(false);
         }
@@ -793,7 +820,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
     if (data.online && data.workspaceId) {
       for (let offset = 0; ; offset += 1000) {
         let query = data.supabase.from("movements")
-          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time")
+          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id")
           .eq("workspace_id", data.workspaceId).order("created_at", { ascending: false })
           .range(offset, offset + 999);
         if (itemFilter) query = query.eq("item_id", itemFilter);
@@ -805,7 +832,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
         const batch: MovementRow[] = result.data.map((row) => ({
           id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
-          note: row.note, createdAt: row.created_at, deviceTime: row.device_time, syncStatus: "synced", includedInBase: true,
+          note: row.note, createdAt: row.created_at, deviceTime: row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
         }));
         allRows.push(...batch);
         await inventoryDb.movements.bulkPut(batch as LocalMovement[]);
@@ -828,22 +855,26 @@ function MovementHistory({ data }: { data: InventoryData }) {
     setAdjustQty(String(-signedQty(row)));
     setReason("");
     setCorrectError("");
+    setCorrectErrorDetail("");
+    setCorrectErrorFieldId(undefined);
     setCorrectMessage("");
   }
 
   async function saveCorrection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!correcting || !data.workspaceId || !data.userId) {
-      setCorrectError("Workspace details are not ready yet.");
+      setCorrectError("Your account is still loading.");
       return;
     }
     const parsedQty = Number(adjustQty);
     if (!Number.isInteger(parsedQty) || parsedQty === 0) {
       setCorrectError("Enter a non-zero whole-number adjustment. Use a minus sign to remove stock.");
+      setCorrectErrorFieldId("adjustment-quantity");
       return;
     }
     if (!reason.trim()) {
       setCorrectError("Enter a reason for this correction.");
+      setCorrectErrorFieldId("correction-reason");
       return;
     }
     const deviceTime = new Date().toISOString();
@@ -865,18 +896,30 @@ function MovementHistory({ data }: { data: InventoryData }) {
 
     setCorrectingBusy(true);
     setCorrectError("");
+    setCorrectErrorDetail("");
+    setCorrectErrorFieldId(undefined);
     try {
       await inventoryDb.movements.add(correction);
       setRows((current) => [correction, ...current]);
-      setCorrectMessage("Correction saved as a new adjustment. It will sync automatically.");
       setCorrecting(null);
       window.dispatchEvent(new Event("sj-inventory-updated"));
       if (navigator.onLine) {
-        void syncPendingMovements(data.supabase, { workspaceId: data.workspaceId, userId: data.userId }, () => {})
-          .then(() => window.dispatchEvent(new Event("sj-inventory-updated")));
+        const result = await syncPendingMovements(data.supabase, { workspaceId: data.workspaceId, userId: data.userId }, () => {});
+        const saved = await inventoryDb.movements.get(correction.id);
+        if (saved?.syncStatus === "synced") {
+          setCorrectMessage("Adjustment saved."); setCorrectMessageKind("success"); playActionFeedback();
+        } else {
+          setCorrectError("Saved on this phone. Couldn't upload, tap to try again.");
+          setCorrectErrorDetail(saved?.syncError ?? result.errors[0] ?? "");
+        }
+        window.dispatchEvent(new Event("sj-inventory-updated"));
+      } else {
+        setCorrectMessage("Saved on this phone. It will upload when you're back online.");
+        setCorrectMessageKind("offline"); playActionFeedback();
       }
-    } catch {
-      setCorrectError("Could not save this adjustment on the device.");
+    } catch (error) {
+      setCorrectError("Couldn't save this adjustment. Check the quantity and reason, then try again.");
+      setCorrectErrorDetail(error instanceof Error ? error.message : String(error));
     } finally {
       setCorrectingBusy(false);
     }
@@ -884,9 +927,9 @@ function MovementHistory({ data }: { data: InventoryData }) {
 
   return <>
     <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between"><div><p className="text-sm font-medium text-primary">Movement log</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">History</h1><p className="mt-1.5 text-sm text-muted">All movements, newest first. Corrections are added as new entries.</p></div><ExportButtons title="Movement history" subtitle={`Filtered movements${fromDate || toDate ? ` · ${fromDate || "earliest"} to ${toDate || "latest"}` : " · All dates"}`} filename={`history-${fromDate || "all"}-${toDate || "dates"}`} columns={historyExportColumns} groups={toHistoryExportGroups(visibleRows)} loadGroups={loadFilteredHistoryForExport} /></div>
-    {(data.error || historyError) && <p role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{historyError || data.error}</p>}
-    {correctMessage && <p role="status" className="mt-5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-primary-dark">{correctMessage}</p>}
-    {queueCount > 0 && <p className="mt-4 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{queueCount} local movement{queueCount === 1 ? "" : "s"} waiting to sync</p>}
+    {(data.error || historyError) && <div className="mt-5"><ActionFeedback kind="error" message={historyError || data.error} details={historyError ? historyErrorDetail || undefined : data.errorDetail || undefined} onDismiss={historyError ? () => { setHistoryError(""); setHistoryErrorDetail(""); } : data.dismissError} actionLabel={data.error || historyError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : historyError && data.online ? () => setPage((current) => current) : undefined} /></div>}
+    {correctMessage && <div className="mt-5"><ActionFeedback kind={correctMessageKind} message={correctMessage} onDismiss={() => setCorrectMessage("")} /></div>}
+    {queueCount > 0 && <p className="mt-4 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{queueCount} saved movement{queueCount === 1 ? "" : "s"} waiting to upload</p>}
 
     <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[auto_minmax(180px,1fr)_auto_auto] lg:items-center" aria-label="Filter history">
@@ -923,7 +966,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
               return <tr key={row.id} className="hover:bg-slate-50">
                 <td className="px-5 py-4"><p className="font-semibold text-foreground">{item?.name ?? "Item"}</p><p className="mt-1 text-xs text-muted">{item?.unit ?? ""}</p></td>
                 <td className="px-5 py-4 text-sm text-muted">{client?.name ?? "Client"}</td>
-                <td className="px-5 py-4"><span className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${typeTone}`}>{movementLabel(row.type)} {impact > 0 ? "+" : ""}{formatQuantity(impact)} {item?.unit ?? ""}</span>{row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-1 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-amber-700"}`}>{row.syncStatus === "failed" ? "Sync failed" : "Pending sync"}</p>}</td>
+                <td className="px-5 py-4"><span className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${typeTone}`}>{movementLabel(row.type)} {impact > 0 ? "+" : ""}{formatQuantity(impact)} {item?.unit ?? ""}</span>{row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-1 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-blue-800"}`}>{row.syncStatus === "failed" ? "Couldn't upload" : "Waiting to upload"}</p>}</td>
                 <td className="max-w-64 px-5 py-4"><p className="truncate text-sm text-foreground">{row.reference || "No reference"}</p>{row.destination && <p className="mt-1 truncate text-xs text-muted">To {row.destination}</p>}{row.type === "adjust" && row.note && <p className="mt-1 truncate text-xs text-muted">Reason: {row.note}</p>}</td>
                 <td className="whitespace-nowrap px-5 py-4 text-sm text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt))}</td>
                 <td className="px-5 py-4 text-right"><button type="button" onClick={() => openCorrection(row)} className="min-h-9 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></td>
@@ -939,7 +982,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           return <li key={row.id} className="px-4 py-4">
             <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item?.name ?? "Item"}</p><p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{row.reference ? ` / ${row.reference}` : ""}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${typeTone}`}>{movementLabel(row.type)}</span></div>
             <div className="mt-3 flex items-center justify-between gap-3"><div><p className={`text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)} <span className="text-xs font-medium text-muted">{item?.unit ?? ""}</span></p><p className="mt-1 text-[11px] text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(row.createdAt))}{row.destination ? ` / To ${row.destination}` : ""}</p></div><button type="button" onClick={() => openCorrection(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></div>
-            {row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-2 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-amber-700"}`}>{row.syncStatus === "failed" ? "Sync failed" : "Pending sync"}</p>}
+            {row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-2 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-blue-800"}`}>{row.syncStatus === "failed" ? "Couldn't upload" : "Waiting to upload"}</p>}
             {row.type === "adjust" && row.note && <p className="mt-2 line-clamp-2 text-xs text-muted">Reason: {row.note}</p>}
           </li>;
         })}</ul>
@@ -950,12 +993,12 @@ function MovementHistory({ data }: { data: InventoryData }) {
 
     {correcting && <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/40 p-0 sm:items-center sm:p-4" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !correctingBusy) setCorrecting(null); }}>
       <section role="dialog" aria-modal="true" aria-labelledby="correction-title" className="w-full max-w-lg rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6">
-        <div className="flex items-start justify-between gap-4"><div><p className="text-sm font-medium text-primary">Append-only correction</p><h2 id="correction-title" className="mt-1 text-xl font-semibold tracking-tight text-foreground">Add an adjustment</h2><p className="mt-1 text-sm text-muted">The original movement stays in history. This adds a new stock movement.</p></div><button type="button" aria-label="Close correction" onClick={() => setCorrecting(null)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface"><X size={18} /></button></div>
+        <div className="flex items-start justify-between gap-4"><div><p className="text-sm font-medium text-primary">History correction</p><h2 id="correction-title" className="mt-1 text-xl font-semibold tracking-tight text-foreground">Add an adjustment</h2><p className="mt-1 text-sm text-muted">The original entry stays in history. This adds a new stock adjustment.</p></div><button type="button" aria-label="Close correction" onClick={() => setCorrecting(null)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface"><X size={18} /></button></div>
         <form onSubmit={saveCorrection} className="mt-5 space-y-4">
           <div className="rounded-xl border border-border bg-surface px-4 py-3"><p className="text-sm font-semibold text-foreground">{itemById.get(correcting.itemId)?.name ?? "Item"}</p><p className="mt-1 text-xs text-muted">{clientById.get(itemById.get(correcting.itemId)?.clientId ?? "")?.name ?? "Client"} · Original movement: {correcting.type} {formatQuantity(correcting.qty)}</p></div>
           <div><label htmlFor="adjustment-quantity" className="mb-2 block text-sm font-semibold text-foreground">Adjustment quantity</label><input id="adjustment-quantity" type="number" step="1" inputMode="text" value={adjustQty} onChange={(event) => { const next = event.target.value; if (next === "" || next === "-" || /^-?\d+$/.test(next)) setAdjustQty(next); }} placeholder="Use a minus sign to remove stock" className="h-12 w-full rounded-xl border border-border px-4 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" required /><p className="mt-1.5 text-xs text-muted">Use whole numbers only. Positive adds stock; negative removes stock. The original movement’s reversal is prefilled.</p></div>
           <div><label htmlFor="correction-reason" className="mb-2 block text-sm font-semibold text-foreground">Reason <span className="text-error">*</span></label><textarea id="correction-reason" value={reason} onChange={(event) => setReason(event.target.value)} rows={3} maxLength={500} placeholder="Explain why this adjustment is needed" className="w-full resize-y rounded-xl border border-border px-4 py-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" required /></div>
-          {correctError && <p role="alert" className="flex items-start gap-2 rounded-xl bg-red-50 px-4 py-3 text-sm text-error"><AlertCircle size={16} className="mt-0.5 shrink-0" />{correctError}</p>}
+          {correctError && <ActionFeedback kind="error" message={correctError} details={correctErrorDetail || undefined} fieldId={correctErrorFieldId} onDismiss={() => { setCorrectError(""); setCorrectErrorDetail(""); setCorrectErrorFieldId(undefined); }} />}
           <div className="flex gap-3 pt-1"><button type="button" disabled={correctingBusy} onClick={() => setCorrecting(null)} className="min-h-12 flex-1 rounded-xl border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-surface">Cancel</button><button type="submit" disabled={correctingBusy || !reason.trim() || !adjustQty} className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:bg-slate-300">{correctingBusy && <LoaderCircle size={17} className="animate-spin" />} Save adjustment</button></div>
         </form>
       </section>

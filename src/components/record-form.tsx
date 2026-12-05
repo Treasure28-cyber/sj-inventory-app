@@ -1,12 +1,15 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AlertCircle, Check, CheckCircle2, ChevronDown, Cloud, CloudOff, LoaderCircle, Minus, Plus, Search, Wifi, WifiOff } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, Cloud, CloudOff, LoaderCircle, Minus, Plus, Search, WifiOff } from "lucide-react";
 import type { User } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedClient, type CachedItem, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements, type SyncIdentity } from "@/lib/movement-sync";
 import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation";
+import { SAVE_COPY, validateFirstProduct } from "@/lib/action-feedback-logic";
+import { ActionFeedback, type FeedbackKind } from "@/components/action-feedback";
+import { playActionFeedback } from "@/lib/action-feedback";
 
 function formatQty(value: number) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: Number.isInteger(value) ? 0 : 3 }).format(value);
@@ -32,14 +35,19 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
   const [reference, setReference] = useState("");
   const [pendingCount, setPendingCount] = useState(0);
   const [online, setOnline] = useState(true);
-  const [syncing, setSyncing] = useState(false);
   const [syncFailed, setSyncFailed] = useState(false);
+  const [syncErrorDetail, setSyncErrorDetail] = useState("");
   const [catalogError, setCatalogError] = useState("");
   const [catalogMessage, setCatalogMessage] = useState("");
   const [saveError, setSaveError] = useState("");
+  const [saveErrorDetail, setSaveErrorDetail] = useState("");
   const [clientActionError, setClientActionError] = useState("");
+  const [clientActionDetail, setClientActionDetail] = useState("");
+  const [clientActionFieldId, setClientActionFieldId] = useState<string | undefined>();
   const [itemActionError, setItemActionError] = useState("");
+  const [itemActionDetail, setItemActionDetail] = useState("");
   const [savedMessage, setSavedMessage] = useState("");
+  const [savedMessageKind, setSavedMessageKind] = useState<FeedbackKind>("success");
   const [saving, setSaving] = useState(false);
   const [addItemOpen, setAddItemOpen] = useState(false);
   const [addClientOpen, setAddClientOpen] = useState(false);
@@ -47,7 +55,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
   const [newClientContact, setNewClientContact] = useState("");
   const [addingClient, setAddingClient] = useState(false);
   const [newItemName, setNewItemName] = useState("");
-  const [newItemUnit, setNewItemUnit] = useState("units");
+  const [newItemUnit, setNewItemUnit] = useState("");
   const [newItemUnitError, setNewItemUnitError] = useState("");
   const [newItemReorderLevel, setNewItemReorderLevel] = useState("5");
   const [newItemSku, setNewItemSku] = useState("");
@@ -72,7 +80,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       .limit(1)
       .maybeSingle();
     if (memberError) throw memberError;
-    if (!member) throw new Error("Your account is not linked to a workspace yet.");
+    if (!member) throw new Error("Your account is not linked to a business yet.");
 
     const workspaceId = member.workspace_id as string;
     const [clientResult, itemResult, levelResult] = await Promise.all([
@@ -130,15 +138,22 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
   const syncQueue = useCallback(async (context: SyncIdentity) => {
     if (!navigator.onLine || syncingRef.current) return;
     syncingRef.current = true;
-    setSyncing(true);
     try {
-      await syncPendingMovements(supabase, context, (message) => setSyncFailed(Boolean(message)));
+      const result = await syncPendingMovements(supabase, context, (message) => setSyncFailed(Boolean(message)));
+      setSyncErrorDetail(result.errors[0] ?? "");
+      if (result.failed) {
+        setSaveError(SAVE_COPY.uploadFailed);
+        setSaveErrorDetail(result.errors[0] ?? "");
+      } else {
+        setSyncFailed(false);
+        setSaveError("");
+        setSaveErrorDetail("");
+      }
       const cachedItems = await inventoryDb.items.where("workspaceId").equals(context.workspaceId).toArray();
       setItems(cachedItems);
       await refreshQueue(context.workspaceId);
     } finally {
       syncingRef.current = false;
-      setSyncing(false);
     }
   }, [refreshQueue, supabase]);
 
@@ -170,10 +185,10 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
           const context = await refreshCatalog(session.user);
           if (context) await syncQueue(context);
         } else if (!storedWorkspace) {
-          setCatalogError("Connect once to load this workspace’s clients and items for offline entry.");
+          setCatalogError("Connect once to load your client and product list for offline use.");
         }
       } catch {
-        if (active) setCatalogError(navigator.onLine ? "Could not load your workspace data." : "No saved workspace data on this device yet.");
+        if (active) setCatalogError(navigator.onLine ? "Couldn't load the latest data. Try refreshing." : "No saved inventory on this phone yet.");
       }
     };
 
@@ -185,7 +200,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
         const context = await refreshCatalog(session.user);
         if (context) await syncQueue(context);
       } catch {
-        setCatalogError("Could not refresh workspace data. Your saved movement is still on this device.");
+        setCatalogError("Couldn't refresh the latest data. Your saved entry is still on this phone.");
       }
     };
     const handleOffline = () => setOnline(false);
@@ -222,7 +237,14 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     : "Choose a date";
   const exceedsStock = false;
   const invalidQuantity = quantity.trim() !== "" && (!Number.isInteger(numericQty) || numericQty <= 0);
-  const canSave = Boolean(identity && selectedClient && selectedItem && movementDate && quantity.trim() && Number.isInteger(numericQty) && numericQty > 0 && !saving);
+  const saveDisabledReason = !identity ? "Your account is still loading."
+    : !selectedClient ? "Choose a client to continue."
+      : !selectedItem ? "Choose a product to continue."
+        : !movementDate ? "Choose a movement date."
+          : !quantity.trim() ? "Enter a quantity to continue."
+            : invalidQuantity ? "Enter a whole quantity greater than zero."
+              : "";
+  const canSave = Boolean(!saveDisabledReason && !saving);
 
   function chooseClient(clientId: string) {
     setSelectedClientId(clientId);
@@ -242,44 +264,75 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
 
   async function addNewClient() {
     if (!newClientName.trim()) {
-      setClientActionError("Enter a business name to continue.");
+      setClientActionError("Enter a business name to continue."); setClientActionFieldId("new-client-name");
       return;
     }
     if (!identity) {
-      setClientActionError("Your workspace is still loading. Wait a moment, then try again.");
+      setClientActionError("Your account is still loading. Wait a moment, then try again."); setClientActionFieldId("new-client-name");
+      return;
+    }
+    const firstProductIssue = validateFirstProduct({ name: newItemName, unit: newItemUnit, reorderLevel: newItemReorderLevel });
+    if (firstProductIssue) {
+      if (firstProductIssue.field === "new-client-first-product-unit") setNewItemUnitError(firstProductIssue.message);
+      setClientActionError(firstProductIssue.message);
+      setClientActionFieldId(firstProductIssue.field);
       return;
     }
     if (!navigator.onLine) {
-      setClientActionError("Connect to the internet to save a client business.");
+      setClientActionError("Connect to the internet to save this business and its first product."); setClientActionFieldId("new-client-name");
       return;
     }
     setAddingClient(true);
     setClientActionError("");
     setSaveError("");
     try {
-      const { data, error } = await supabase.from("clients").insert({
+      const { data: newClientData, error: clientError } = await supabase.from("clients").insert({
         workspace_id: identity.workspaceId,
         name: newClientName.trim(),
         contact: newClientContact.trim() || null,
       }).select("id,workspace_id,name").single();
-      if (error) throw error;
+      if (clientError) throw clientError;
+      const firstProductName = newItemName.trim();
+      const firstProductUnit = newItemUnit.trim();
+      const firstProductReorderLevel = Number(newItemReorderLevel);
+      const firstProductCode = newItemSku.trim() || null;
+      const { data: firstProductData, error: productError } = await supabase.from("items").insert({
+        workspace_id: newClientData.workspace_id,
+        client_id: newClientData.id,
+        name: firstProductName,
+        sku: firstProductCode,
+        unit: firstProductUnit,
+        reorder_level: firstProductReorderLevel,
+      }).select("id,workspace_id,client_id,name,sku,unit,reorder_level").single();
+      if (productError) {
+        await supabase.from("clients").delete().eq("id", newClientData.id).eq("workspace_id", identity.workspaceId);
+        throw productError;
+      }
       const newClient: CachedClient = {
-        id: data.id,
-        workspaceId: data.workspace_id,
-        name: data.name,
+        id: newClientData.id,
+        workspaceId: newClientData.workspace_id,
+        name: newClientData.name,
       };
+      const firstProduct: CachedItem = { id: firstProductData.id, workspaceId: firstProductData.workspace_id, clientId: firstProductData.client_id, name: firstProductData.name, sku: firstProductData.sku, unit: firstProductData.unit, reorderLevel: Number(firstProductData.reorder_level), onHand: 0 };
       await inventoryDb.clients.put(newClient);
+      await inventoryDb.items.put(firstProduct);
       setClients((current) => [...current, newClient].sort((a, b) => a.name.localeCompare(b.name)));
-      chooseClient(newClient.id);
+      setItems((current) => [...current, firstProduct].sort((a, b) => a.name.localeCompare(b.name)));
+      setSelectedClientId(newClient.id);
+      setSelectedItemId(firstProduct.id);
+      setItemSearch(firstProduct.name);
       setNewClientName("");
       setNewClientContact("");
+      setNewItemName(""); setNewItemSku(""); setNewItemUnit(""); setNewItemReorderLevel("5"); setNewItemUnitError("");
       setAddClientOpen(false);
       setClientActionError("");
-      setCatalogMessage(`Client added. Now add products for ${newClient.name}.`);
+      setClientActionFieldId(undefined);
+      setCatalogMessage(`${newClient.name} saved with ${firstProduct.name}.`);
+      playActionFeedback();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Could not save the client business. Try again.";
-      setClientActionError(message);
-      setSaveError(message);
+      setClientActionError("Couldn't save this client. Check the name and try again.");
+      setClientActionDetail(error instanceof Error ? error.message : String(error));
+      setClientActionFieldId("new-client-name");
     } finally {
       setAddingClient(false);
     }
@@ -292,11 +345,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     setSaveError("");
     setSavedMessage("");
     const deviceTime = new Date().toISOString();
-    const balanceAfterMovement = onHand + numericQty;
     const movementVerb = "Received";
-    const lowStockMessage = balanceAfterMovement <= selectedItem.reorderLevel
-      ? ` Low-stock alert reached at ${formatQty(selectedItem.reorderLevel)} ${selectedItem.unit}.`
-      : "";
     // Store the selected business date at local noon so its calendar day stays
     // stable in the UTC-based daily closing view.
     const movementTime = new Date(`${movementDate}T12:00:00`).toISOString();
@@ -323,12 +372,28 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       await inventoryDb.movements.add(movement);
       setMovements((current) => [movement, ...current]);
       setPendingCount((count) => count + 1);
-      setSavedMessage(`${movementVerb} ${formatQty(numericQty)} ${selectedItem.unit}. ${formatQty(balanceAfterMovement)} ${selectedItem.unit} on hand.${lowStockMessage} ${navigator.onLine ? "Syncing to the workspace." : "It will sync when you reconnect."}`);
       setQuantity("");
       setReference("");
-      if (navigator.onLine) void syncQueue(identity);
-    } catch {
+      if (navigator.onLine) {
+        await syncQueue(identity);
+        const savedMovement = await inventoryDb.movements.get(movement.id);
+        if (savedMovement?.syncStatus === "synced") {
+          const updatedItem = await inventoryDb.items.get(selectedItem.id);
+          setSavedMessage(`${movementVerb} ${formatQty(numericQty)} ${selectedItem.unit} of ${selectedItem.name}. ${formatQty(updatedItem?.onHand ?? onHand + numericQty)} ${selectedItem.unit} on hand.`);
+          setSavedMessageKind("success");
+          playActionFeedback();
+        } else {
+          setSaveError(`Saved on this phone. ${SAVE_COPY.uploadFailed}`);
+          setSaveErrorDetail(savedMovement?.syncError ?? syncErrorDetail);
+        }
+      } else {
+        setSavedMessage(SAVE_COPY.savedOffline);
+        setSavedMessageKind("offline");
+        playActionFeedback();
+      }
+    } catch (error) {
       setSaveError("Could not save on this device. Check available storage and try again.");
+      setSaveErrorDetail(error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
     }
@@ -340,7 +405,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       return;
     }
     if (!identity) {
-      setItemActionError("Your workspace is still loading. Wait a moment, then try again.");
+      setItemActionError("Your account is still loading. Wait a moment, then try again.");
       return;
     }
     if (!newItemName.trim()) {
@@ -370,7 +435,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
         client_id: selectedClient.id,
         name: newItemName.trim(),
         sku: newItemSku.trim() || null,
-        unit: newItemUnit.trim() || "units",
+        unit: newItemUnit.trim(),
         reorder_level: reorderLevel,
       }).select("id,workspace_id,client_id,name,sku,unit,reorder_level").single();
       if (error) throw error;
@@ -390,15 +455,16 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       setItemSearch(newItem.name);
       setNewItemName("");
       setNewItemSku("");
-      setNewItemUnit("units");
+      setNewItemUnit("");
       setNewItemUnitError("");
       setNewItemReorderLevel("5");
       setAddItemOpen(false);
       setItemActionError("");
+      setCatalogMessage(`${newItem.name.trim()} saved for ${selectedClient.name}.`);
+      playActionFeedback();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Could not save the product. Try again.";
-      setItemActionError(message);
-      setSaveError(message);
+      setItemActionError("Couldn't save this product. Check the details and try again.");
+      setItemActionDetail(error instanceof Error ? error.message : String(error));
     } finally {
       setAddingItem(false);
     }
@@ -412,14 +478,13 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
           <p className="mt-1.5 text-sm text-muted">{type === "in" ? "Record goods received into stock." : "Record goods sent out to a rider."}</p>
           <p className="mt-1 text-sm text-muted">{formattedMovementDate}</p>
         </div>
-        <div className={`inline-flex w-fit items-center gap-2 rounded-full border px-3 py-2 text-xs font-medium ${syncFailed ? "border-red-200 bg-red-50 text-error" : "border-border bg-white text-muted"}`}>
-          {syncFailed ? <CloudOff size={15} /> : <Cloud size={15} />}
-          {pendingCount > 0 ? <><span>{pendingCount} pending sync</span>{syncFailed && <span>· Sync issue</span>}</> : syncFailed ? "Sync failed" : online ? "All changes synced" : "Offline"}
+        <div className="inline-flex w-fit items-center gap-2 rounded-full border border-border bg-white px-3 py-2 text-xs font-medium text-muted">
+          {online ? <Cloud size={15} /> : <CloudOff size={15} />}
+          {!online ? "Offline" : pendingCount ? `Waiting to upload (${pendingCount})` : "Online"}
         </div>
       </div>
 
-      {!online && <div className="mt-5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"><WifiOff size={17} className="mt-0.5 shrink-0" /><p>Offline mode. Movements save on this device and sync when you reconnect.</p></div>}
-      {syncFailed && <div role="status" className="mt-4 flex flex-col gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-error sm:flex-row sm:items-center sm:justify-between"><div className="flex items-start gap-2"><AlertCircle size={17} className="mt-0.5 shrink-0" /><p>A movement could not sync. Check the connection or available stock; the saved entry will retry.</p></div><button type="button" onClick={() => { if (identity) void syncQueue(identity); }} disabled={!online || syncing || !identity} className="ui-button-danger inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg px-4 text-sm font-semibold">{syncing && <LoaderCircle size={15} className="animate-spin" />}{syncing ? "Retrying..." : "Retry sync"}</button></div>}
+      {syncFailed && !saveError && <div className="mt-4"><ActionFeedback kind="error" message="Couldn't upload, tap to try again." details={syncErrorDetail || undefined} onDismiss={() => setSyncFailed(false)} actionLabel="Try again" onAction={() => { if (identity) void syncQueue(identity); }} /></div>}
       {catalogError && clients.length === 0 && <div role="status" className="mt-5 rounded-xl border border-border bg-white px-4 py-3 text-sm text-muted">{catalogError}</div>}
 
       <form onSubmit={saveMovement} className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_12px_rgba(30,64,175,0.05)] sm:p-7 lg:p-8">
@@ -437,17 +502,23 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
               <ChevronDown size={18} className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-muted" />
             </div>
             {clients.length === 0 && !catalogError && <p className="mt-2 text-sm text-muted">No client businesses yet. Add the business whose products you want to track.</p>}
-            {catalogMessage && <p role="status" className="mt-2 text-sm text-primary-dark">{catalogMessage}</p>}
+            {catalogMessage && <div className="mt-3"><ActionFeedback kind="success" message={catalogMessage} onDismiss={() => setCatalogMessage("")} /></div>}
             {addClientOpen && <div className="mt-3 rounded-xl border border-border bg-slate-50 p-4">
-              <div className="mb-3"><p className="text-sm font-semibold text-foreground">Add a client business</p><p className="mt-0.5 text-xs text-muted">You can add its products right after saving.</p></div>
+              <div className="mb-3"><p className="text-sm font-semibold text-foreground">Add a client business</p><p className="mt-0.5 text-xs text-muted">Add at least one product below; the business and product will be saved together.</p></div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div><label htmlFor="new-client-name" className="mb-1.5 block text-xs font-semibold text-foreground">Business name</label><input id="new-client-name" autoFocus value={newClientName} onChange={(event) => { setNewClientName(event.target.value); setClientActionError(""); }} placeholder="e.g. Northstar Foods" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
                 <div><label htmlFor="new-client-contact" className="mb-1.5 block text-xs font-semibold text-foreground">Contact (optional)</label><input id="new-client-contact" type="tel" inputMode="numeric" pattern="[0-9]{0,11}" maxLength={11} value={newClientContact} onChange={(event) => { setNewClientContact(event.target.value.replace(/\D/g, "").slice(0, 11)); setClientActionError(""); }} placeholder="Phone number (up to 11 digits)" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
               </div>
-              {clientActionError && <p role="alert" className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-error">{clientActionError}</p>}
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div><label htmlFor="new-client-first-product-name" className="mb-1 block text-xs font-semibold">First product</label><input id="new-client-first-product-name" value={newItemName} onChange={(event) => setNewItemName(event.target.value)} placeholder="Product name" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-sm" /></div>
+                <div><label htmlFor="new-client-first-product-code" className="mb-1 block text-xs font-semibold">Product code (optional)</label><input id="new-client-first-product-code" value={newItemSku} onChange={(event) => setNewItemSku(event.target.value)} placeholder="e.g. SKU-001" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-sm" /></div>
+                <div><label htmlFor="new-client-first-product-unit" className="mb-1 block text-xs font-semibold">Unit</label><input id="new-client-first-product-unit" value={newItemUnit} maxLength={UNIT_LABEL_MAX_LENGTH} onChange={(event) => { setNewItemUnit(event.target.value); setNewItemUnitError(""); }} placeholder="e.g. pieces, bags, cartons" aria-invalid={Boolean(newItemUnitError)} aria-describedby="new-item-unit-hint new-item-unit-error" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-sm" />{newItemUnitError && <p id="new-item-unit-error" className="mt-1 text-xs text-error">{newItemUnitError}</p>}</div>
+                <div><label htmlFor="new-client-first-product-alert" className="mb-1 block text-xs font-semibold">Low-stock alert at</label><input id="new-client-first-product-alert" type="number" min="0" step="1" value={newItemReorderLevel} onChange={(event) => setNewItemReorderLevel(event.target.value)} className="h-11 w-full rounded-lg border border-border bg-white px-3 text-sm" /></div>
+              </div>
+              {clientActionError && <div className="mt-3"><ActionFeedback kind="error" message={clientActionError} details={clientActionDetail || undefined} fieldId={clientActionFieldId ?? "new-client-name"} onDismiss={() => { setClientActionError(""); setClientActionDetail(""); setClientActionFieldId(undefined); }} /></div>}
               <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
                 <button type="button" onClick={() => setAddClientOpen(false)} className="min-h-11 rounded-lg px-4 text-sm font-medium text-muted hover:bg-white">Cancel</button>
-                <button type="button" onClick={() => void addNewClient()} disabled={addingClient} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-wait disabled:opacity-60">{addingClient && <LoaderCircle size={15} className="animate-spin" />}{addingClient ? "Saving client..." : "Save client"}</button>
+                <button type="button" onClick={() => void addNewClient()} disabled={addingClient} title={addingClient ? "Saving client…" : undefined} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-wait disabled:opacity-60">{addingClient && <LoaderCircle size={15} className="animate-spin" />}{addingClient ? "Saving client..." : "Save client"}</button>
               </div>
             </div>}
             </section>
@@ -459,26 +530,26 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
             </div>
             <div className="relative">
               <Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" />
-              <input ref={searchRef} id="item-search" type="search" value={itemSearch} onChange={(event) => { setItemSearch(event.target.value); setSelectedItemId(""); setSaveError(""); }} disabled={!selectedClientId} placeholder={selectedClient ? "Search product name or SKU" : "Add or choose a client business first"} className="h-13 w-full rounded-xl border border-border bg-white pl-11 pr-4 text-base outline-none transition placeholder:text-slate-400 focus:border-primary focus:ring-4 focus:ring-blue-100 disabled:bg-slate-50" />
+              <input ref={searchRef} id="item-search" type="search" value={itemSearch} onChange={(event) => { setItemSearch(event.target.value); setSelectedItemId(""); setSaveError(""); }} disabled={!selectedClientId} placeholder={selectedClient ? "Search product name or code" : "Add or choose a client business first"} className="h-13 w-full rounded-xl border border-border bg-white pl-11 pr-4 text-base outline-none transition placeholder:text-slate-400 focus:border-primary focus:ring-4 focus:ring-blue-100 disabled:bg-slate-50" />
             </div>
             {selectedClientId && !selectedItem && <div className="mt-2 max-h-52 overflow-y-auto rounded-xl border border-border bg-white">
-              {matchingItems.length ? matchingItems.map((item) => <button key={item.id} type="button" onClick={() => { setSelectedItemId(item.id); setItemSearch(item.name); setSaveError(""); }} className="flex min-h-12 w-full items-center justify-between gap-3 border-b border-border px-4 text-left last:border-b-0 hover:bg-surface"><span className="min-w-0"><span className="block truncate text-sm font-medium text-foreground">{item.name}</span><span className="block text-xs text-muted">{item.sku ? `${item.sku} · ${item.unit}` : item.unit}</span></span><span className="shrink-0 text-xs text-muted">{formatQty(item.onHand)} on hand</span></button>) : <div className="px-4 py-3"><p className="text-sm font-medium text-foreground">{clientItems.length === 0 ? `No products for ${selectedClient?.name} yet.` : "No products match your search."}</p><p className="mt-1 text-xs text-muted">{clientItems.length === 0 ? "Use “Add product” to create the first one." : "Try a different product name or SKU."}</p></div>}
+              {matchingItems.length ? matchingItems.map((item) => <button key={item.id} type="button" onClick={() => { setSelectedItemId(item.id); setItemSearch(item.name); setSaveError(""); }} className="flex min-h-12 w-full items-center justify-between gap-3 border-b border-border px-4 text-left last:border-b-0 hover:bg-surface"><span className="min-w-0"><span className="block truncate text-sm font-medium text-foreground">{item.name}</span><span className="block text-xs text-muted">{item.sku ? `${item.sku} · ${item.unit}` : item.unit}</span></span><span className="shrink-0 text-xs text-muted">{formatQty(item.onHand)} on hand</span></button>) : <div className="px-4 py-3"><p className="text-sm font-medium text-foreground">{clientItems.length === 0 ? `No products for ${selectedClient?.name} yet.` : "No products match your search."}</p><p className="mt-1 text-xs text-muted">{clientItems.length === 0 ? "Use “Add product” to create the first one." : "Try a different product name or code."}</p></div>}
             </div>}
 
             {addItemOpen && selectedClient && <div className="mt-3 rounded-xl border border-border bg-slate-50 p-4">
               <div className="mb-3"><p className="text-sm font-semibold text-foreground">Add product for {selectedClient.name}</p><p className="mt-0.5 text-xs text-muted">Products are tracked separately for each client business.</p></div>
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <input autoFocus value={newItemName} onChange={(event) => { setNewItemName(event.target.value); setItemActionError(""); }} placeholder="Item name" aria-label="New item name" className="h-11 rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" />
-                <input value={newItemSku} onChange={(event) => { setNewItemSku(event.target.value); setItemActionError(""); }} placeholder="SKU (optional)" aria-label="New item SKU" className="h-11 rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" />
+                <div><label htmlFor="new-item-name" className="mb-1 block text-xs font-semibold">Product name</label><input id="new-item-name" autoFocus value={newItemName} onChange={(event) => { setNewItemName(event.target.value); setItemActionError(""); }} placeholder="Product name" className="h-11 w-full rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" /></div>
+                <div><label htmlFor="new-item-code" className="mb-1 block text-xs font-semibold">Product code (optional)</label><input id="new-item-code" value={newItemSku} onChange={(event) => { setNewItemSku(event.target.value); setItemActionError(""); }} placeholder="e.g. SKU-001" aria-describedby="new-item-code-hint" className="h-11 w-full rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" /><p id="new-item-code-hint" className="mt-1 text-[11px] text-muted">A code you use to identify this product.</p></div>
                 <div>
-                  <input value={newItemUnit} maxLength={UNIT_LABEL_MAX_LENGTH} onChange={(event) => { setNewItemUnit(event.target.value); setNewItemUnitError(""); setItemActionError(""); }} placeholder="e.g. pieces, bags, cartons" aria-label="Unit label" aria-invalid={Boolean(newItemUnitError)} aria-describedby="new-item-unit-hint new-item-unit-error" className="h-11 w-full rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" />
+                  <label htmlFor="new-item-unit" className="mb-1 block text-xs font-semibold">Unit</label><input id="new-item-unit" value={newItemUnit} maxLength={UNIT_LABEL_MAX_LENGTH} onChange={(event) => { setNewItemUnit(event.target.value); setNewItemUnitError(""); setItemActionError(""); }} placeholder="e.g. pieces, bags, cartons" aria-invalid={Boolean(newItemUnitError)} aria-describedby="new-item-unit-hint new-item-unit-error" className="h-11 w-full rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" />
                   <p id="new-item-unit-hint" className="mt-1 text-[11px] text-muted">The label for counting this product. Enter quantities elsewhere.</p>
                   {newItemUnitError && <p id="new-item-unit-error" role="alert" className="mt-1 text-xs text-error">{newItemUnitError}</p>}
                 </div>
                 <div><label htmlFor="new-item-reorder-level" className="mb-1 block text-xs font-semibold text-foreground">Low-stock alert at</label><input id="new-item-reorder-level" type="number" min="0" step="1" inputMode="numeric" value={newItemReorderLevel} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setNewItemReorderLevel(next); setItemActionError(""); }} className="h-11 w-full rounded-lg border border-border px-3 text-sm outline-none focus:border-primary" /><p className="mt-1 text-[11px] text-muted">Alert when on hand reaches this amount.</p></div>
               </div>
-              {itemActionError && <p role="alert" className="mt-3 rounded-lg bg-red-50 px-3 py-2 text-sm text-error">{itemActionError}</p>}
-              <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setAddItemOpen(false)} className="min-h-11 rounded-lg px-4 text-sm text-muted hover:bg-white">Cancel</button><button type="button" onClick={() => void addNewItem()} disabled={addingItem} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-wait disabled:opacity-60">{addingItem && <LoaderCircle size={15} className="animate-spin" />}{addingItem ? "Saving product..." : "Save product"}</button></div>
+              {itemActionError && <div className="mt-3"><ActionFeedback kind="error" message={itemActionError} details={itemActionDetail || undefined} fieldId="new-item-name" onDismiss={() => { setItemActionError(""); setItemActionDetail(""); }} /></div>}
+              <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setAddItemOpen(false)} className="min-h-11 rounded-lg px-4 text-sm text-muted hover:bg-white">Cancel</button><button type="button" onClick={() => void addNewItem()} disabled={addingItem} title={addingItem ? "Saving product…" : undefined} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-wait disabled:opacity-60">{addingItem && <LoaderCircle size={15} className="animate-spin" />}{addingItem ? "Saving product..." : "Save product"}</button></div>
             </div>}
           </section>
 
@@ -514,13 +585,17 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
           </section>
         </div>
 
-        {(saveError || savedMessage) && <div role={saveError ? "alert" : "status"} className={`mt-5 flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm ${saveError ? "border-red-200 bg-red-50 text-error" : "border-emerald-200 bg-emerald-50 text-emerald-900"}`}>{saveError ? <AlertCircle size={17} className="mt-0.5 shrink-0" aria-hidden="true" /> : <CheckCircle2 size={17} className="mt-0.5 shrink-0 text-emerald-600" aria-hidden="true" />}<p>{saveError || savedMessage}</p></div>}
-        {catalogError && clients.length > 0 && <p className="mt-3 flex items-center gap-2 text-xs text-muted"><Wifi size={14} />Using saved workspace data. {catalogError}</p>}
-        <button type="submit" disabled={!canSave} className="mt-6 flex min-h-[58px] w-full items-center justify-center gap-2 rounded-xl bg-primary px-5 text-base font-semibold text-white shadow-sm transition hover:bg-primary-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:bg-slate-300 sm:ml-auto sm:w-auto sm:min-w-72">
-          {saving ? <LoaderCircle size={19} className="animate-spin" /> : <Check size={19} />}
-          {saving ? "Saving on this device…" : "Save receipt"}
-        </button>
-        <p className="mt-3 text-center text-xs text-muted">Saved locally first. {online ? "Syncs automatically." : "Will sync when you’re back online."}</p>
+        {catalogError && clients.length > 0 && <p className="mt-3 text-xs text-muted">Using saved data on this phone. {catalogError}</p>}
+        <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end">
+          <button type="submit" disabled={!canSave} title={saveDisabledReason || undefined} className="flex min-h-[58px] w-full items-center justify-center gap-2 rounded-xl bg-primary px-5 text-base font-semibold text-white shadow-sm transition hover:bg-primary-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:bg-slate-300 sm:w-auto sm:min-w-72">
+            {saving ? <LoaderCircle size={19} className="animate-spin" /> : <Check size={19} />}
+            {saving ? "Saving…" : "Save receipt"}
+          </button>
+          {saveDisabledReason && !saving && <p className="text-xs text-muted">{saveDisabledReason}</p>}
+          {saveError && <ActionFeedback kind="error" message={saveError} details={saveErrorDetail || undefined} onDismiss={() => { setSaveError(""); setSaveErrorDetail(""); }} actionLabel={syncFailed ? "Couldn't upload, tap to try again" : undefined} onAction={syncFailed ? () => { if (identity) void syncQueue(identity); } : undefined} />}
+          {savedMessage && <ActionFeedback kind={savedMessageKind} message={savedMessage} onDismiss={() => setSavedMessage("")} />}
+        </div>
+        <p className="mt-3 text-center text-xs text-muted">Your saved entries will upload when you’re back online.</p>
       </form>
       <p className="mt-4 flex items-center justify-center gap-1.5 text-center text-xs text-muted">{online ? <Cloud size={14} /> : <WifiOff size={14} />} After saving, the client stays selected for your next entry.</p>
     </div>
