@@ -12,7 +12,7 @@ The basic flow is:
 flowchart LR
     A[Sign in] --> B[Add or choose a client]
     B --> C[Add or choose a product]
-    C --> D[Record Stock In or Stock Out]
+    C --> D[Receive goods or Dispatch Out / Return]
     D --> E[Stock balance updates]
     E --> F[Home: today's activity and low stock]
     E --> G[History: individual movements and corrections]
@@ -21,18 +21,18 @@ flowchart LR
 
 ## Important terms
 
-| Term                | Meaning in the app                                                                                                                       |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| **Workspace**       | The SJ Inventory account area that holds its client businesses, products, and movements.                                                 |
-| **Client**          | A business whose goods the workspace tracks.                                                                                             |
-| **Product / item**  | A type of goods tracked for one client, such as “Rice 50 kg Bag.” The same product name for two clients is tracked separately.           |
+| Term                | Meaning in the app                                                                                                                |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| **Workspace**       | The SJ Inventory account area that holds its client businesses, products, and movements.                                          |
+| **Client**          | A business whose goods the workspace tracks.                                                                                      |
+| **Product / item**  | A type of goods tracked for one client, such as “Rice 50 kg Bag.” The same product name for two clients is tracked separately.    |
 | **Unit**            | A short text label for a product’s quantity, such as bags, cartons, or pieces. Do not put a quantity or digits in the unit field. |
-| **Movement**        | A dated record that stock came in, went out, or was corrected.                                                                           |
-| **On hand**         | The current calculated quantity remaining for one product and client.                                                                    |
-| **Low-stock alert** | The quantity at or below which the item is shown as low stock.                                                                           |
-| **Reference**       | Optional paperwork or transaction identifier, such as a waybill number.                                                                  |
-| **Destination**     | Optional location or recipient for a Stock Out movement.                                                                                 |
-| **Pending sync**    | A movement saved in this browser on this device that has not yet been confirmed in Supabase.                                             |
+| **Movement**        | A dated record that stock came in, went out, or was corrected.                                                                    |
+| **On hand**         | The current calculated quantity remaining for one product and client.                                                             |
+| **Low-stock alert** | The quantity at or below which the item is shown as low stock.                                                                    |
+| **Reference**       | Optional paperwork or transaction identifier, such as a waybill number.                                                           |
+| **Destination**     | Optional location or recipient for an Out movement.                                                                                |
+| **Pending sync**    | A movement saved in this browser on this device that has not yet been confirmed in Supabase.                                      |
 
 ## Before the user signs in
 
@@ -61,13 +61,13 @@ The left sidebar links to **Home**, **Dispatch**, **Stock**, **History**, and **
 
 ### On a phone
 
-The bottom navigation provides **Home**, **Stock**, a prominent central **Dispatch** button, **History**, and **Reports**. Tap the account avatar at the top to open Settings. Receive Goods is opened from Home or Stock and does not add another navigation item.
+The bottom navigation provides **Home**, **Stock**, a prominent central **Dispatch** button, **History**, and **Reports**. Tap the account avatar at the top to open Settings. **Receive goods** is opened from Home or Stock and does not add another navigation item.
 
-The central **Dispatch** button opens the rider dispatch and return workflow. Receive Goods is available from Home and Stock.
+The central **Dispatch** button opens the Out to rider and Return workflows. **Receive goods** is its own page, opened from Home or Stock.
 
 ## First-time inventory setup
 
-Use **Receive goods** to add a client and product catalogue, then record starting stock. Dispatch is for recording goods going out to a rider.
+**Receive goods** is its own page for adding a client and product catalogue and recording received stock. **Dispatch** records goods going Out to a rider or being Returned by a rider.
 
 1. Open **Receive goods** from Home or Stock.
 2. Under **Client**, choose an existing client or select **Add client**.
@@ -78,7 +78,7 @@ Use **Receive goods** to add a client and product catalogue, then record startin
 7. Select **Save product**. It is now available for that client and begins with **0 on hand**.
 8. Select the product, enter the received quantity and date, then save the receipt to record its starting stock.
 
-Adding a product defines _what_ will be tracked. It does not set a starting stock quantity. The starting quantity is a Stock In movement so the app has a dated record of how that stock entered the system.
+Adding a product defines _what_ will be tracked. It does not set a starting stock quantity. Record opening stock through **Receive goods** so the app has a dated record of how it entered the system.
 
 The low-stock alert is a whole number. New products start with an alert of 5 unless changed during setup. A workspace member can change an item’s name, unit label, and alert later from the Stock page. Saving these details does not change stock quantities or movement records. The live database rule checks newly inserted or edited item rows, and the constraint has been validated against existing rows after the Treasure Tea unit was corrected to `pieces`.
 
@@ -88,25 +88,31 @@ Adding or editing the client and product catalogue requires an internet connecti
 
 ### Home: what needs attention today
 
-Home is the daily overview. It shows:
+Home is the daily overview. Its **Today** row shows four separate quantities:
 
-- **Today in**: the total quantity received today.
-- **Today out**: the total quantity sent out today.
-- **Total on hand**: the sum of the quantities recorded across the inventory items.
+- **Received today**: goods received today.
+- **Went out today**: goods dispatched today.
+- **Came back today**: goods returned by riders today.
+- **Still with riders**: total dispatched quantity minus total returned quantity.
+- **On hand**: totals grouped by unit, across all clients. Quantities with different units are not added together.
 - **Low stock**: products whose on-hand quantity is at or below their low-stock alert.
-- **Recent movements**: the latest recorded activity, with a link to the full History page.
+- **Recent movements**: the five newest entries, with the movement, quantity, rider when applicable, and entry time. Select **View history** for the full log.
 
 Select **View stock** to investigate a low-stock item or **View history** to review more activity. If there are no products, choose **Set up inventory** to go to Record.
 
-The Home total adds quantity numbers across products. Because products can use different units (for example, bags and cartons), use the Stock page to interpret each product’s actual quantity and unit.
+Use the Stock page to see each product and client separately.
 
 ### Dispatch: record rider dispatches and returns
 
-Dispatch records goods going out to a rider or coming back from a rider. Each dispatch and return is linked to the rider who handled it. Out entries support multiple product lines, a manually entered amount per line, an optional destination, and an optional waybill/reference. Every line needs a client, that client’s product, a whole-number quantity greater than zero, and a non-negative entered amount. The app shows stock on hand and prevents combined lines from dispatching more than available stock. Returns are selected from the chosen rider’s outstanding dispatch lines and cannot exceed what remains with that rider. A return is recorded as its own movement, not as new stock received. Dispatch entries are grouped into a run.
+Dispatch has two workflows: **Out to rider** and **Return**. Choose a rider from the list; riders are added, renamed, and deactivated only in **Settings**. If no riders exist, use the Settings link shown on Dispatch.
+
+An Out can contain multiple product lines. Each line requires a client, that client’s product, a whole-number quantity greater than zero, and a non-negative amount typed for that dispatch line. The amount is not a product price. Destination and waybill/reference are optional. The app shows stock on hand and prevents combined lines from exceeding available stock. Dispatch entries are grouped into a run.
+
+A Return is selected from the chosen rider’s outstanding Out entries. Its quantity cannot exceed what remains with that rider. A Return is a separate movement that adds stock back; it is not a new receipt. After saving an Out, **Save and start another rider** clears product lines and resets the rider selection. **Clear form** clears product lines while keeping the selected rider.
 
 ### Receive goods: record client stock received
 
-Open **Receive goods** from the Home shortcut or the top of Stock. Choose a client and one of that client’s products, enter the quantity received, date, and optional waybill reference, then save. This records Stock In: goods brought by the client into the warehouse.
+Open the separate **Receive goods** page from Home or Stock. Choose a client and one of that client’s products, enter the quantity received, date, and optional waybill/reference, then save. This records goods received into stock.
 
 Then:
 
@@ -115,10 +121,9 @@ Then:
 3. Enter the quantity. Quantities are whole numbers greater than zero; use the minus and plus buttons to decrease or increase by one.
 4. Choose the date the movement occurred. It defaults to today and can be changed for earlier or late entries.
 5. Optionally enter a reference, such as a waybill number.
-6. For Stock Out, optionally enter the destination, such as a depot, shop, or recipient.
-7. Select **Save movement**.
+6. Select **Save movement**.
 
-Before saving an Out, the form shows the current on-hand quantity and prevents an entry larger than the available stock. The confirmation message states the quantity received or sent and the resulting on-hand quantity. If the result reaches the low-stock alert, the confirmation also says so.
+The confirmation message states the quantity received and resulting on-hand quantity. If the result reaches the low-stock alert, the confirmation also says so. Use Dispatch for Out and Return entries.
 
 The selected product remains available for the next entry, which is useful when logging several receipts for the same client.
 
@@ -133,7 +138,7 @@ Search by product name, SKU, or client. Filter the list by client. On a phone, p
 
 Use **Edit item** beside an item to change its name, unit label, and low-stock alert. Unit labels must be 1–40 characters and contain no digits. The editor shows an inline error for an invalid label. Saving item details does not change quantities or movements. To change stock, record a movement instead.
 
-If Stock is empty, go to Record and add a client and product. Remember to record the product’s opening stock with Stock In if goods are already on hand.
+If Stock is empty, go to **Receive goods** and add a client and its first product. Record the opening quantity there if goods are already on hand.
 
 ### History: inspect individual movements
 
@@ -141,7 +146,7 @@ History is the movement log, ordered newest first. Each entry identifies the pro
 
 Use the filters to narrow the list by:
 
-- All movements, Stock In, or Stock Out.
+- All movements, **Received**, **Out**, or **Returned**.
 - Client.
 - Date range.
 - Product or adjustments under **More filters**.
@@ -150,7 +155,7 @@ Select **Clear filters** to return to the full list. Use **Load older movements*
 
 #### Correcting a movement
 
-Movements are kept as an audit trail. They are not edited or deleted in place. If an entry is wrong, select **Correct** on that row, enter the signed adjustment quantity and a reason, then save. A positive adjustment adds stock; a negative adjustment removes stock. The correction appears as a new adjustment, while the original entry remains in History.
+Movements are kept as an audit trail and are never edited or deleted. If an entry is wrong, select **Correct** on that row, enter the signed adjustment quantity and a reason, then save. A positive adjustment adds stock; a negative adjustment removes stock. The new History row describes the original movement and reason in plain wording, and the original entry receives a **Corrected** tag.
 
 ### Reports: understand a day’s stock changes
 
@@ -170,7 +175,7 @@ If no rows appear, check the selected date and client. The daily report only has
 
 ### Settings: see the account and sign out
 
-Settings shows the signed-in account’s display name, email address, workspace, and role. The **Riders** section lets a connected user add, rename, and remove riders. A rider with movement or run history is deactivated so old records keep their rider; a rider with no history can be permanently removed. Deactivated riders can be reactivated. The **Sign out** button ends the session on this device and returns to the login page. Other devices remain signed in.
+Settings shows the signed-in account’s display name, email address, workspace, and role. The **Riders** section is the only place to add, rename, deactivate, or reactivate riders. A rider with movement or run history is deactivated so old records retain the rider; a rider with no history can be removed. The **Sign out** button ends the session on this device and returns to the login page. Other devices remain signed in.
 
 Settings does not edit profile details, invite staff, change passwords, or show sync controls. Ask the workspace owner for account or access changes.
 
@@ -179,7 +184,7 @@ Settings does not edit profile details, invite staff, change passwords, or show 
 For each product and client:
 
 ```text
-On hand = Stock In - Stock Out + Returns + signed adjustments
+On hand = In - Out + Returns + signed adjustments
 ```
 
 Example: 7 on hand, 2 sent out to a rider, then 1 returned gives 6 on hand. A separate example is 39 on hand plus 50 received, then 50 dispatched, leaving 39. If the item’s low-stock alert is 5, it is flagged **Low** when on hand is 5 or less.
@@ -188,7 +193,7 @@ The **unit** is the label attached to that product’s count. Keep the unit cons
 
 ## Saving, syncing, and offline use
 
-The app saves a movement in the current browser on the device first, then syncs it to the workspace when the internet is available. On the Record page, the status indicates whether changes are synced, waiting, or have a sync issue.
+The app saves a movement in the current browser on the device first, then syncs it to the workspace when the internet is available. Movement entry screens indicate whether a save is synced, waiting, or has a sync issue.
 
 Once synced, workspace members can see the shared data when they sign in on another device. Movements that are still pending exist only in the browser where they were entered.
 
@@ -196,14 +201,14 @@ Once synced, workspace members can see the shared data when they sign in on anot
 - **Offline:** the movement stays in that browser’s local queue and should sync after reconnecting.
 - **Pending or failed:** keep the browser’s site data on that device until the movement syncs. Clearing browser storage or switching devices before syncing can remove a movement that has not reached the workspace yet.
 
-If the Record page shows a sync failure after you reconnect, check the connection and available stock, then select **Retry sync**. The app also retries automatically.
+If a movement screen shows a sync failure after you reconnect, check the connection and available stock, then select **Retry sync** when shown. The app also retries automatically.
 
 Client and product setup require a connection. The first visit and sign-in also require a connection.
 
 ## Quick daily routine
 
 1. Open Home and check the low-stock list.
-2. Choose **Receive goods** to record goods brought in by clients.
+2. Choose **Receive goods** to record goods received from clients.
 3. Choose **Dispatch** and record each rider’s outgoing goods or returns.
 4. Open Stock to confirm the current balances and statuses.
 5. Use History to find a specific movement or correct a mistake with a reason.
@@ -213,7 +218,7 @@ Client and product setup require a connection. The first visit and sign-in also 
 
 - Let a visitor create an account or reset their own password.
 - Let an owner invite or manage users inside the app.
-- Set the opening quantity as part of product creation; use a Stock In movement for that.
+- Set the opening quantity as part of product creation; use **Receive goods** to record opening stock.
 - Convert between units automatically.
 - Accept digits in a unit label; enter counts in the quantity field instead.
 - Change or delete a saved movement; use a reasoned adjustment instead.
