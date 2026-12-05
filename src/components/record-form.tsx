@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { AlertCircle, Check, ChevronDown, Cloud, CloudOff, LoaderCircle, Minus, Plus, Search, WifiOff } from "lucide-react";
+import { AlertCircle, Check, ChevronDown, Cloud, LoaderCircle, Minus, Plus, Search, WifiOff } from "lucide-react";
 import type { User } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedClient, type CachedItem, type LocalMovement } from "@/lib/inventory-db";
@@ -33,7 +33,6 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
   const [quantity, setQuantity] = useState("");
   const [movementDate, setMovementDate] = useState(localDateInputValue);
   const [reference, setReference] = useState("");
-  const [pendingCount, setPendingCount] = useState(0);
   const [online, setOnline] = useState(true);
   const [syncFailed, setSyncFailed] = useState(false);
   const [syncErrorDetail, setSyncErrorDetail] = useState("");
@@ -67,7 +66,6 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     const all = await inventoryDb.movements.toArray();
     const scoped = workspaceId ? all.filter((movement) => movement.workspaceId === workspaceId) : all;
     setMovements(scoped.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-    setPendingCount(scoped.filter((movement) => movement.syncStatus !== "synced").length);
     setSyncFailed(scoped.some((movement) => movement.syncStatus === "failed"));
   }, []);
 
@@ -80,7 +78,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       .limit(1)
       .maybeSingle();
     if (memberError) throw memberError;
-    if (!member) throw new Error("Your account is not linked to a business yet.");
+    if (!member) throw new Error("Your account isn't linked to a business yet. Ask the owner to add you.");
 
     const workspaceId = member.workspace_id as string;
     const [clientResult, itemResult, levelResult] = await Promise.all([
@@ -268,7 +266,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       return;
     }
     if (!identity) {
-      setClientActionError("Your account is still loading. Wait a moment, then try again."); setClientActionFieldId("new-client-name");
+      setClientActionError("Setting up your account… Wait a moment, then try again."); setClientActionFieldId("new-client-name");
       return;
     }
     const firstProductIssue = validateFirstProduct({ name: newItemName, unit: newItemUnit, reorderLevel: newItemReorderLevel });
@@ -286,28 +284,24 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     setClientActionError("");
     setSaveError("");
     try {
-      const { data: newClientData, error: clientError } = await supabase.from("clients").insert({
-        workspace_id: identity.workspaceId,
-        name: newClientName.trim(),
-        contact: newClientContact.trim() || null,
-      }).select("id,workspace_id,name").single();
-      if (clientError) throw clientError;
       const firstProductName = newItemName.trim();
       const firstProductUnit = newItemUnit.trim();
       const firstProductReorderLevel = Number(newItemReorderLevel);
       const firstProductCode = newItemSku.trim() || null;
-      const { data: firstProductData, error: productError } = await supabase.from("items").insert({
-        workspace_id: newClientData.workspace_id,
-        client_id: newClientData.id,
-        name: firstProductName,
-        sku: firstProductCode,
-        unit: firstProductUnit,
-        reorder_level: firstProductReorderLevel,
-      }).select("id,workspace_id,client_id,name,sku,unit,reorder_level").single();
-      if (productError) {
-        await supabase.from("clients").delete().eq("id", newClientData.id).eq("workspace_id", identity.workspaceId);
-        throw productError;
-      }
+      const { data: createdData, error: createError } = await supabase.rpc("create_client_with_first_product", {
+        p_workspace_id: identity.workspaceId,
+        p_client_name: newClientName.trim(),
+        p_client_contact: newClientContact.trim(),
+        p_product_name: firstProductName,
+        p_product_sku: firstProductCode,
+        p_product_unit: firstProductUnit,
+        p_reorder_level: firstProductReorderLevel,
+      });
+      if (createError) throw createError;
+      const { client: newClientData, item: firstProductData } = createdData as {
+        client: { id: string; workspace_id: string; name: string };
+        item: { id: string; workspace_id: string; client_id: string; name: string; sku: string | null; unit: string; reorder_level: number };
+      };
       const newClient: CachedClient = {
         id: newClientData.id,
         workspaceId: newClientData.workspace_id,
@@ -371,7 +365,6 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     try {
       await inventoryDb.movements.add(movement);
       setMovements((current) => [movement, ...current]);
-      setPendingCount((count) => count + 1);
       setQuantity("");
       setReference("");
       if (navigator.onLine) {
@@ -477,10 +470,6 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
           <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">{type === "in" ? "Receive goods" : "Dispatch goods"}</h1>
           <p className="mt-1.5 text-sm text-muted">{type === "in" ? "Record goods received into stock." : "Record goods sent out to a rider."}</p>
           <p className="mt-1 text-sm text-muted">{formattedMovementDate}</p>
-        </div>
-        <div className="inline-flex w-fit items-center gap-2 rounded-full border border-border bg-white px-3 py-2 text-xs font-medium text-muted">
-          {online ? <Cloud size={15} /> : <CloudOff size={15} />}
-          {!online ? "Offline" : pendingCount ? `Waiting to upload (${pendingCount})` : "Online"}
         </div>
       </div>
 

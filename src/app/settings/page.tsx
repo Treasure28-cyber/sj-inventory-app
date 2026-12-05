@@ -1,10 +1,11 @@
 import { redirect } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, LogOut } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
-import { signOut } from "./actions";
 import { RiderManagement } from "@/components/rider-management";
 import { FeedbackPreferences } from "@/components/feedback-preferences";
+import { ExportAllData, SignOutConfirmation } from "@/components/settings-actions";
+import { UploadStatus } from "@/components/upload-status";
 
 // Settings is personalized and reads the signed-in user's request cookies.
 export const dynamic = "force-dynamic";
@@ -34,7 +35,7 @@ export default async function SettingsPage() {
         <ArrowLeft size={16} aria-hidden="true" /> Back to dashboard
       </Link>
       <h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground">Settings</h1>
-      <p className="mt-2 text-sm text-muted">Your profile and account access.</p>
+      <p className="mt-2 text-sm text-muted">Your account, riders, saved entries and data export.</p>
       <section className="mt-7 rounded-2xl border border-border bg-white p-5 sm:p-6">
         <div className="flex items-center gap-4 sm:gap-5">
           <span aria-hidden="true" className="flex size-14 shrink-0 items-center justify-center rounded-full bg-primary text-lg font-semibold text-white sm:size-16">{initials}</span>
@@ -43,12 +44,11 @@ export default async function SettingsPage() {
       </section>
       <RiderManagement />
       <FeedbackPreferences />
+      <UploadStatus settings />
+      <ExportAllData />
       <section className="mt-5 overflow-hidden rounded-2xl border border-border bg-white">
         <div className="border-b border-border bg-slate-50 px-5 py-4 sm:px-6"><h2 className="text-sm font-semibold text-foreground">Account</h2></div>
-        <form action={signOut} className="flex flex-col gap-4 px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-          <div className="min-w-0"><h3 className="text-sm font-semibold text-error">Sign out</h3><p className="mt-1 text-sm text-muted">End this session on this device. Other devices stay signed in.</p></div>
-          <button type="submit" className="ui-button-danger inline-flex min-h-11 w-full shrink-0 items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold sm:w-auto"><LogOut size={16} /> Sign out</button>
-        </form>
+        <SignOutConfirmation />
       </section>
       <p className="mt-6 text-xs text-muted">SJ Inventory{workspace?.name ? ` / ${workspace.name}` : ""}</p>
     </main>

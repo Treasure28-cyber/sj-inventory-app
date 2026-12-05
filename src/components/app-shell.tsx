@@ -2,6 +2,7 @@ import Link from "next/link";
 import { DispatchPage } from "@/components/dispatch-page";
 import { ReceivePage } from "@/components/receive-page";
 import { WorkspacePage } from "@/components/workspace-page";
+import { UploadStatus } from "@/components/upload-status";
 import { ArrowLeftRight, Boxes, ClipboardList, LayoutDashboard, Package, Plus, Settings, Truck } from "lucide-react";
 
 const navigation = [
@@ -41,7 +42,7 @@ export function AppShell({ section = "Home" }: { section?: string }) {
       <header className="sticky top-0 z-10 flex h-[68px] items-center justify-between border-b border-border bg-white/95 px-4 backdrop-blur sm:px-7 lg:px-10">
         <div className="flex items-center gap-3 lg:hidden"><span className="flex size-9 items-center justify-center rounded-xl bg-primary text-white"><Boxes size={20} /></span><span className="text-sm font-bold tracking-tight">SJ Inventory</span></div>
         <div className="hidden items-center gap-2 text-sm text-muted lg:flex"><span>Home</span><span className="text-slate-300">/</span><span className="font-medium text-foreground">{section}</span></div>
-        <Link href="/settings" aria-label="Account settings" className="ml-auto flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">SJ</Link>
+        <div className="ml-auto flex items-center gap-3"><UploadStatus /><Link href="/settings" aria-label="Account settings" className="flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">SJ</Link></div>
       </header>
       <main className="mx-auto w-full max-w-[1440px] px-4 pb-28 pt-7 sm:px-7 sm:pt-9 lg:px-10 lg:pb-12">
         {section === "Home" ? <WorkspacePage section="Home" /> : section === "Dispatch" ? <DispatchPage /> : section === "Receive" ? <ReceivePage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}

@@ -116,7 +116,7 @@ function useInventorySnapshot() {
     const { data: member, error: memberError } = await supabase.from("members")
       .select("workspace_id").eq("user_id", session.user.id).limit(1).maybeSingle();
     if (memberError) throw memberError;
-    if (!member) throw new Error("Your account is not linked to a business.");
+    if (!member) throw new Error("Your account isn't linked to a business yet. Ask the owner to add you.");
     const currentWorkspace = member.workspace_id as string;
 
     const interrupted = await inventoryDb.movements.where("workspaceId").equals(currentWorkspace)
@@ -251,8 +251,8 @@ function useInventorySnapshot() {
 
 export function WorkspaceViews({ section }: { section: Section }) {
   const data = useInventorySnapshot();
-  if (data.loading && !data.workspaceId) return <div role="status" aria-label="Loading your inventory" aria-busy="true" className="min-h-[50vh] animate-pulse space-y-6">
-    <span className="sr-only">Loading your inventory...</span>
+  if (data.loading && !data.workspaceId) return <div role="status" aria-label="Setting up your account" aria-busy="true" className="min-h-[50vh] animate-pulse space-y-6">
+    <span className="sr-only">Setting up your account…</span>
     <div><div className="h-3 w-28 rounded bg-slate-200" /><div className="mt-3 h-8 w-56 rounded bg-slate-200" /><div className="mt-2 h-4 w-72 max-w-full rounded bg-slate-100" /></div>
     <div className="grid gap-4 sm:grid-cols-3">{[0, 1, 2].map((item) => <div key={item} className="h-32 rounded-2xl border border-border bg-white p-5"><div className="h-3 w-24 rounded bg-slate-100" /><div className="mt-5 h-7 w-16 rounded bg-slate-200" /><div className="mt-3 h-3 w-32 rounded bg-slate-100" /></div>)}</div>
     <div className="grid gap-5 xl:grid-cols-2">{[0, 1].map((item) => <div key={item} className="h-64 rounded-2xl border border-border bg-white p-5"><div className="h-4 w-28 rounded bg-slate-200" /><div className="mt-2 h-3 w-40 rounded bg-slate-100" /><div className="mt-7 space-y-4">{[0, 1, 2].map((row) => <div key={row} className="h-10 rounded-lg bg-slate-100" />)}</div></div>)}</div>
@@ -374,7 +374,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
         })}</ul> : <div className="px-6 py-9 text-center"><p className="text-sm text-muted">No movements recorded yet.</p><Link href="/record" className="mt-3 inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Record your first movement</Link></div>}
       </section>
     </div>
-    {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading latest inventory…</p>}
+    {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading your latest stock…</p>}
   </>;
 }
 
@@ -507,7 +507,7 @@ function DailyReports({ data }: { data: InventoryData }) {
       })}
     </div>
     {!loading && !groups.length && !reportError && <div className="mt-5 rounded-2xl border border-border bg-white px-6 py-14 text-center"><Boxes size={28} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{!data.items.length ? "Set up your inventory first" : "No closing rows for this selection"}</p><p className="mt-1 text-sm text-muted">{!data.items.length ? "Add a client business and its products, then record movements." : "Choose another date or client, or record a movement for this date."}</p>{!data.items.length && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link>}</div>}
-    {loading && <p className="mt-5 flex items-center justify-center gap-2 text-sm text-muted"><LoaderCircle size={16} className="animate-spin" /> Loading daily closing…</p>}
+    {loading && <p className="mt-5 flex items-center justify-center gap-2 text-sm text-muted"><LoaderCircle size={16} className="animate-spin" /> Preparing your daily report…</p>}
   </>;
 }
 
@@ -673,7 +673,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
       })}</ul>
     </section>}
     {!data.loading && !filtered.length && <div className="mt-4 rounded-2xl border border-border bg-white px-6 py-12 text-center"><Boxes size={27} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{data.items.length ? "No products found" : "Your inventory is ready to set up"}</p><p className="mt-1 text-sm text-muted">{data.items.length ? "Try another search or client." : "Add a client business and its first products to start tracking stock."}</p>{!data.items.length && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link>}</div>}
-    {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading stock...</p>}
+    {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading your stock…</p>}
   </>;
 }
 
@@ -987,7 +987,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           </li>;
         })}</ul>
       </> : <div className="px-6 py-14 text-center"><Search size={26} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{!data.items.length ? "Set up your inventory first" : page === 0 && !clientFilter && !itemFilter && !typeFilter && !fromDate && !toDate ? "No movements recorded yet" : "No movements found"}</p><p className="mt-1 text-sm text-muted">{!data.items.length ? "Add a client business and products, then record their stock movements." : page === 0 && !clientFilter && !itemFilter && !typeFilter && !fromDate && !toDate ? "Record a movement to start building your history." : "Try changing or clearing your filters."}</p>{!data.items.length && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link>}{data.items.length > 0 && page === 0 && !clientFilter && !itemFilter && !typeFilter && !fromDate && !toDate && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Record first movement</Link>}</div>}
-      {fetching && <div className="flex items-center justify-center gap-2 border-t border-border px-5 py-4 text-xs text-muted"><LoaderCircle size={15} className="animate-spin" /> Loading history…</div>}
+      {fetching && <div className="flex items-center justify-center gap-2 border-t border-border px-5 py-4 text-xs text-muted"><LoaderCircle size={15} className="animate-spin" /> Loading your movement history…</div>}
       {!fetching && hasMore && <div className="border-t border-border p-4 text-center"><button type="button" onClick={() => setPage((current) => current + 1)} className="min-h-10 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface">Load older movements</button></div>}
     </section>
 
