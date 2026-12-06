@@ -35,6 +35,6 @@ Multi-state **Locations (states)** is frozen and removed from the active plan. A
 - Phases C and D: tested by the user; requested fixes are complete in this work.
 - Phase E: complete; Home shows separate daily activity figures and on-hand totals grouped by unit.
 - Phase F: complete; Add product starts with an empty unit and has a guided placeholder, labels, and responsive layout.
-- Phase H: UI polish and linked dispatch cancellation are prepared. The local migration is `20261206000300_linked_dispatch_cancellations.sql`; it has not been applied to production. Local database execution is pending because the Docker engine was unavailable in this session.
+- Phase H: UI polish and linked dispatch cancellation are implemented. The local migration `20261206000300_linked_dispatch_cancellations.sql` passed the local SQL test, including workspace RLS, rider matching, cancellation balance, and revoked `UPDATE` privileges. It has not been applied to production.
 
 Keep this document current as work is completed and product decisions are made.

@@ -113,12 +113,20 @@ do $$
 declare
   balance numeric;
 begin
-  if has_table_privilege('authenticated', 'public.movements', 'UPDATE') then
-    raise exception 'Authenticated must not have UPDATE on movements';
-  end if;
-  if has_table_privilege('authenticated', 'public.dispatch_runs', 'UPDATE')
+  if has_table_privilege('authenticated', 'public.movements', 'UPDATE')
+     or has_table_privilege('authenticated', 'public.dispatch_runs', 'UPDATE')
      or has_table_privilege('authenticated', 'public.dispatch_run_lines', 'UPDATE') then
-    raise exception 'Authenticated must not have UPDATE on dispatch tables';
+    raise exception 'Authenticated must not have UPDATE on movements, dispatch_runs, or dispatch_run_lines';
+  end if;
+  if has_table_privilege('anon', 'public.movements', 'UPDATE')
+     or has_table_privilege('anon', 'public.dispatch_runs', 'UPDATE')
+     or has_table_privilege('anon', 'public.dispatch_run_lines', 'UPDATE') then
+    raise exception 'Anon must not have UPDATE on movements, dispatch_runs, or dispatch_run_lines';
+  end if;
+  if has_table_privilege('service_role', 'public.movements', 'UPDATE')
+     or has_table_privilege('service_role', 'public.dispatch_runs', 'UPDATE')
+     or has_table_privilege('service_role', 'public.dispatch_run_lines', 'UPDATE') then
+    raise exception 'Service role must not have UPDATE on append-only movement tables';
   end if;
 
   begin

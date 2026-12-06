@@ -11,6 +11,11 @@ alter table public.movements
   add constraint movements_cancellation_shape_check
     check (not cancels_dispatch or (type = 'adjust' and qty > 0 and corrects_movement_id is not null));
 
+-- Supabase may grant table privileges broadly by default. These ledgers stay
+-- insert-only for API roles; row-level policies are not a substitute for it.
+revoke update on public.movements, public.dispatch_runs, public.dispatch_run_lines
+  from public, anon, authenticated, service_role;
+
 create index movements_corrects_movement_idx
   on public.movements (workspace_id, corrects_movement_id)
   where corrects_movement_id is not null;
