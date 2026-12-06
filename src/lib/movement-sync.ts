@@ -101,6 +101,8 @@ export async function syncPendingMovements(
           run_id: movement.runId ?? null,
           amount_naira: movement.amountNaira ?? null,
           source_movement_id: movement.sourceMovementId ?? null,
+          corrects_movement_id: movement.correctsMovementId ?? null,
+          cancels_dispatch: movement.cancelsDispatch ?? false,
           reference: movement.reference,
           destination: movement.destination,
           note: movement.note,

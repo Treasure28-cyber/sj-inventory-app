@@ -20,6 +20,7 @@ import { syncPendingMovements } from "@/lib/movement-sync";
 import { ActionFeedback } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
 import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation";
+import { correctionMatchesSource, totalOutRiderBalance } from "@/lib/rider-balance";
 import { ExportButtons } from "@/components/export-buttons";
 import type { ExportColumn, ExportGroup, ExportRow } from "@/lib/export-types";
 
@@ -35,10 +36,13 @@ interface MovementRow {
   qty: number;
   riderId?: string | null;
   runId?: string | null;
+  sourceMovementId?: string | null;
   amountNaira?: number | null;
   reference: string | null;
   destination: string | null;
   note: string | null;
+  correctsMovementId?: string | null;
+  cancelsDispatch?: boolean;
   createdAt: string;
   deviceTime: string | null;
   syncStatus?: LocalMovement["syncStatus"];
@@ -290,6 +294,7 @@ type InventoryData = ReturnType<typeof useInventorySnapshot>;
 function HomeDashboard({ data }: { data: InventoryData }) {
   const [todayRows, setTodayRows] = useState<MovementRow[]>([]);
   const [recentRows, setRecentRows] = useState<MovementRow[]>([]);
+  const [riderRows, setRiderRows] = useState<MovementRow[]>([]);
   const [metricError, setMetricError] = useState("");
   const [metricErrorDetail, setMetricErrorDetail] = useState("");
   const today = new Date();
@@ -304,7 +309,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const dispatched = combinedToday.filter((row) => row.type === "out").reduce((sum, row) => sum + row.qty, 0);
   const returnedToday = combinedToday.filter((row) => row.type === "return").reduce((sum, row) => sum + row.qty, 0);
   const totalsByUnit = [...data.items.reduce((totals, item) => totals.set(item.unit, (totals.get(item.unit) ?? 0) + item.onHand), new Map<string, number>())];
-  const stillWithRiders = data.movements.reduce((sum, movement) => sum + (movement.type === "out" ? movement.qty : movement.type === "return" ? -movement.qty : 0), 0);
+  const stillWithRiders = totalOutRiderBalance([...riderRows, ...data.movements].filter((row, index, rows) => rows.findIndex((candidate) => candidate.id === row.id) === index));
   const lowStock = data.items.filter((item) => item.onHand <= item.reorderLevel).sort((a, b) => a.onHand - b.onHand);
   const shownRecent = [...recentRows, ...data.movements.filter((row) => !data.online || row.syncStatus !== "synced")]
     .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
@@ -332,10 +337,24 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           }
           return collected;
         };
-        const [dayRows, recentResult] = await Promise.all([
+        const loadRiderRows = async () => {
+          const collected: Record<string, unknown>[] = [];
+          for (let offset = 0; ; offset += 1000) {
+            const result = await data.supabase.from("movement_entry_times")
+              .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,source_movement_id,corrects_movement_id,cancels_dispatch")
+              .eq("workspace_id", data.workspaceId).in("type", ["out", "return", "adjust"])
+              .range(offset, offset + 999);
+            if (result.error) throw result.error;
+            collected.push(...result.data);
+            if (result.data.length < 1000) break;
+          }
+          return collected;
+        };
+        const [dayRows, recentResult, riderRowsResult] = await Promise.all([
           loadToday(),
           data.supabase.from("movement_entry_times").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
             .eq("workspace_id", data.workspaceId).order("entry_time", { ascending: false }).limit(5),
+          loadRiderRows(),
         ]);
         if (recentResult.error) throw recentResult.error;
         const toRow = (row: Record<string, unknown>): MovementRow => ({
@@ -343,11 +362,15 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference as string | null,
           destination: row.destination as string | null, note: row.note as string | null, createdAt: String(row.created_at),
           riderId: row.rider_id as string | null,
+          sourceMovementId: row.source_movement_id as string | null,
+          correctsMovementId: row.corrects_movement_id as string | null,
+          cancelsDispatch: row.cancels_dispatch as boolean | undefined,
           deviceTime: (row.entry_time ?? row.device_time) as string | null, syncStatus: "synced", includedInBase: true,
         });
         if (alive) {
           setTodayRows(dayRows.map((row) => toRow(row)));
           setRecentRows(recentResult.data.map((row) => toRow(row)));
+          setRiderRows(riderRowsResult.map((row) => toRow(row)));
           setMetricError("");
         }
       } catch (error) {
@@ -379,7 +402,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           const item = byItem.get(movement.itemId);
           const client = item ? byClient.get(item.clientId) : undefined;
           const impact = signedQty(movement);
-          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{item?.name ?? "Item"} · {movementLabel(movement.type)} · {item?.unit ?? ""} · {movement.riderId ? `Rider ${byRider.get(movement.riderId)?.name ?? "unknown"}` : ""} · {new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(movement)))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
+          return <li key={movement.id} className="flex items-center gap-3 px-5 py-4 sm:px-6"><span className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${impact >= 0 ? "bg-blue-50 text-primary" : "bg-slate-100 text-slate-700"}`}>{movement.type === "in" ? <ArrowDownToLine size={17} /> : movement.type === "out" ? <ArrowUpFromLine size={17} /> : <ArrowLeftRight size={17} />}</span><div className="min-w-0 flex-1"><p className="truncate text-sm font-semibold text-foreground">{client?.name ?? "Inventory movement"}</p><p className="mt-0.5 truncate text-xs text-muted">{movementLabel(movement.type)} {formatQuantity(Math.abs(impact))} {item?.unit ?? "pieces"}{(movement.type === "out" || movement.type === "return") && movement.riderId ? " | Rider " + (byRider.get(movement.riderId)?.name ?? "unknown") : ""} | {new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(movementEntryTime(movement)))}</p></div><span className={`whitespace-nowrap text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)}</span></li>;
         })}</ul> : <div className="px-6 py-9 text-center"><p className="text-sm text-muted">No movements recorded yet.</p><Link href="/record" className="mt-3 inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Record your first movement</Link></div>}
       </section>
     </div>
@@ -506,7 +529,7 @@ function DailyReports({ data }: { data: InventoryData }) {
     {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
     <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
       <div className="grid gap-3 sm:grid-cols-[220px_minmax(220px,1fr)_auto] sm:items-end">
-        <div><label htmlFor="report-date" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Report date</label><input id="report-date" type="date" value={date} onChange={(event) => setDate(event.target.value)} className="h-12 w-full rounded-xl border border-border px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+        <div><label htmlFor="report-date" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Report date</label><input id="report-date" type="date" autoComplete="off" value={date} onChange={(event) => setDate(event.target.value)} className="h-12 w-full rounded-xl border border-border px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
         <div><label htmlFor="report-client" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Client <span className="font-normal normal-case">· optional</span></label><div className="relative"><select id="report-client" value={clientFilter} onChange={(event) => setClientFilter(event.target.value)} className="h-12 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100"><option value="">All clients</option>{data.clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select><ChevronDown size={17} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div></div>
         <button type="button" onClick={() => setRequestKey((key) => key + 1)} disabled={loading} className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface disabled:opacity-60">{loading ? <LoaderCircle size={16} className="animate-spin" /> : <Search size={16} />} Refresh</button>
       </div>
@@ -624,17 +647,17 @@ function StockBrowser({ data }: { data: InventoryData }) {
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <div>
           <label htmlFor={`item-name-${item.id}`} className="block text-xs font-semibold text-foreground">Item name</label>
-          <input id={`item-name-${item.id}`} value={itemNameDraft} onChange={(event) => { setItemNameDraft(event.target.value); setLevelError(""); }} maxLength={120} className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" />
+          <input id={`item-name-${item.id}`} autoComplete="off" value={itemNameDraft} onChange={(event) => { setItemNameDraft(event.target.value); setLevelError(""); }} maxLength={120} className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" />
         </div>
         <div>
           <label htmlFor={`item-unit-${item.id}`} className="block text-xs font-semibold text-foreground">Unit</label>
-          <input id={`item-unit-${item.id}`} value={unitDraft} onChange={(event) => { setUnitDraft(event.target.value); setUnitEditorError(""); }} maxLength={UNIT_LABEL_MAX_LENGTH} placeholder="e.g. pieces, bags, cartons" aria-invalid={Boolean(unitEditorError)} aria-describedby={`item-unit-hint-${item.id} item-unit-error-${item.id}`} className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" />
+          <input id={`item-unit-${item.id}`} autoComplete="off" value={unitDraft} onChange={(event) => { setUnitDraft(event.target.value); setUnitEditorError(""); }} maxLength={UNIT_LABEL_MAX_LENGTH} placeholder="e.g. pieces, bags, cartons" aria-invalid={Boolean(unitEditorError)} aria-describedby={`item-unit-hint-${item.id} item-unit-error-${item.id}`} className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" />
           <p id={`item-unit-hint-${item.id}`} className="mt-1 text-[11px] text-muted">The label for counting this product. Enter quantities elsewhere.</p>
           {unitEditorError && <p id={`item-unit-error-${item.id}`} role="alert" className="mt-1 text-xs text-error">{unitEditorError}</p>}
         </div>
         <div>
           <label htmlFor={`reorder-level-${item.id}`} className="block text-xs font-semibold text-foreground">Low-stock alert quantity</label>
-          <input id={`reorder-level-${item.id}`} type="number" min="0" step="1" inputMode="numeric" value={levelDraft} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setLevelDraft(next); setLevelError(""); }} className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" />
+          <input id={`reorder-level-${item.id}`} type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off" value={levelDraft} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setLevelDraft(next); setLevelError(""); }} className="mt-1 h-10 w-full rounded-lg border border-border bg-white px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" />
           <p className="mt-1 text-[11px] text-muted">Show Low when on hand reaches or falls below this amount.</p>
         </div>
       </div>
@@ -651,7 +674,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
     <div className="mt-5"><Link href="/receive" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowDownToLine size={18} /> Receive goods</Link></div>
     {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
     <section className="mt-5 flex flex-col gap-3 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5 md:flex-row md:items-center">
-      <div className="relative min-w-0 md:flex-1"><Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search items..." aria-label="Search items" className="h-12 w-full rounded-xl border border-border pl-11 pr-4 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+      <div className="relative min-w-0 md:flex-1"><Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" /><input autoComplete="off" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search items..." aria-label="Search items" className="h-12 w-full rounded-xl border border-border pl-11 pr-4 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
       <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:-mx-5 sm:px-5 md:mx-0 md:max-w-[62%] md:px-0" aria-label="Filter stock by client">
         <button type="button" aria-pressed={!clientFilter} onClick={() => setClientFilter("")} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-semibold transition ${!clientFilter ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>All clients</button>
         {data.clients.map((client) => <button key={client.id} type="button" aria-pressed={clientFilter === client.id} onClick={() => setClientFilter(client.id)} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${clientFilter === client.id ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>{client.name}</button>)}
@@ -718,6 +741,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
   const [historyError, setHistoryError] = useState("");
   const [historyErrorDetail, setHistoryErrorDetail] = useState("");
   const [correcting, setCorrecting] = useState<MovementRow | null>(null);
+  const [goodsNeverLeft, setGoodsNeverLeft] = useState(false);
   const [adjustQty, setAdjustQty] = useState("");
   const [reason, setReason] = useState("");
   const [correctingBusy, setCorrectingBusy] = useState(false);
@@ -730,9 +754,18 @@ function MovementHistory({ data }: { data: InventoryData }) {
   const itemById = new Map(data.items.map((item) => [item.id, item]));
   const clientById = new Map(data.clients.map((client) => [client.id, client]));
   const riderById = new Map(data.riders.map((rider) => [rider.id, rider]));
-  const correctedMovementIds = new Set(rows.filter((row) => row.type === "adjust")
-    .map((row) => correctionTargetId(row.note)).filter((id): id is string => Boolean(id)));
-  const wasCorrected = (row: MovementRow) => correctedMovementIds.has(row.id);
+  const wasCorrected = (row: MovementRow) => rows.some((candidate) => {
+    const isLinked = candidate.type === "adjust" && (candidate.correctsMovementId === row.id || (!candidate.correctsMovementId && correctionTargetId(candidate.note) === row.id));
+    const settled = row.type === "out" ? rows.filter((entry) =>
+      (entry.type === "return" && entry.sourceMovementId === row.id) ||
+      (entry.type === "adjust" && entry.qty > 0 && (entry.correctsMovementId === row.id || entry.note?.endsWith(`\n[correction:${row.id}]`))),
+    ).reduce((sum, entry) => sum + entry.qty, 0) : 0;
+    return isLinked && correctionMatchesSource(row, candidate, settled);
+  });
+  const outStillWithRider = (row: MovementRow) => row.qty - rows.filter((entry) =>
+    (entry.type === "return" && entry.sourceMovementId === row.id) ||
+    (entry.type === "adjust" && entry.cancelsDispatch && entry.correctsMovementId === row.id),
+  ).reduce((sum, entry) => sum + entry.qty, 0);
   const clientItems = data.items.filter((item) => !clientFilter || item.clientId === clientFilter);
   const historyExportColumns: ExportColumn[] = [
     { key: "date", header: "Date", width: 16 },
@@ -757,7 +790,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
         let nextHasMore = false;
         if (data.online && data.workspaceId) {
           let query = data.supabase.from("movement_entry_times")
-            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
+            .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,run_id,source_movement_id,corrects_movement_id,cancels_dispatch,entry_time")
             .eq("workspace_id", data.workspaceId)
             .order("entry_time", { ascending: false })
             .range(page * 100, page * 100 + 99);
@@ -770,7 +803,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           fetched = remote.map((row) => ({
             id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
             type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
-            note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
+            note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, runId: row.run_id, sourceMovementId: row.source_movement_id, correctsMovementId: row.corrects_movement_id, cancelsDispatch: row.cancels_dispatch, syncStatus: "synced", includedInBase: true,
           }));
           nextHasMore = remote.length === 100;
           await inventoryDb.movements.bulkPut(fetched as LocalMovement[]);
@@ -853,7 +886,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
     if (data.online && data.workspaceId) {
       for (let offset = 0; ; offset += 1000) {
         let query = data.supabase.from("movement_entry_times")
-          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
+          .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,run_id,source_movement_id,corrects_movement_id,cancels_dispatch,entry_time")
         .eq("workspace_id", data.workspaceId).order("entry_time", { ascending: false })
           .range(offset, offset + 999);
         if (itemFilter) query = query.eq("item_id", itemFilter);
@@ -865,7 +898,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
         const batch: MovementRow[] = result.data.map((row) => ({
           id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
-          note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, syncStatus: "synced", includedInBase: true,
+          note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, runId: row.run_id, sourceMovementId: row.source_movement_id, correctsMovementId: row.corrects_movement_id, cancelsDispatch: row.cancels_dispatch, syncStatus: "synced", includedInBase: true,
         }));
         allRows.push(...batch);
         await inventoryDb.movements.bulkPut(batch as LocalMovement[]);
@@ -885,6 +918,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
 
   function openCorrection(row: MovementRow) {
     setCorrecting(row);
+    setGoodsNeverLeft(false);
     setAdjustQty(String(-signedQty(row)));
     setReason("");
     setCorrectError("");
@@ -893,8 +927,15 @@ function MovementHistory({ data }: { data: InventoryData }) {
     setCorrectMessage("");
   }
 
+  function openGoodsNeverLeft(row: MovementRow) {
+    setCorrecting(row);
+    setGoodsNeverLeft(true);
+    setAdjustQty(String(Math.max(0, outStillWithRider(row))));
+    setReason(""); setCorrectError(""); setCorrectErrorDetail(""); setCorrectErrorFieldId(undefined); setCorrectMessage("");
+  }
+
   function correctionDescription(row: MovementRow, sourceRows: MovementRow[] = rows) {
-    const targetId = correctionTargetId(row.note);
+    const targetId = row.correctsMovementId ?? correctionTargetId(row.note);
     const source = targetId ? sourceRows.find((candidate) => candidate.id === targetId) : undefined;
     const reasonText = visibleMovementNote(row.note)
       .replace(/^Correction of .*?\. Reason:\s*/, "")
@@ -902,7 +943,8 @@ function MovementHistory({ data }: { data: InventoryData }) {
     if (!source) return visibleMovementNote(row.note).replace(/^Correction for [^:]+:/, "Correction of an earlier movement:");
     const item = itemById.get(source.itemId);
     const date = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(movementEntryTime(source)));
-    return `Correction of ${movementLabel(source.type)} ${formatQuantity(signedQty(source))} ${item?.unit ?? "pieces"} on ${date}. Reason: ${reasonText}`;
+    const correctionText = `Correction of ${movementLabel(source.type)} ${formatQuantity(signedQty(source))} ${item?.unit ?? "pieces"} on ${date}. Reason: ${reasonText}`;
+    return row.cancelsDispatch ? `Goods never left. ${correctionText}` : correctionText;
   }
 
   async function saveCorrection(event: FormEvent<HTMLFormElement>) {
@@ -912,7 +954,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
       return;
     }
     const parsedQty = Number(adjustQty);
-    if (!Number.isInteger(parsedQty) || parsedQty === 0) {
+    if (!Number.isInteger(parsedQty) || (goodsNeverLeft ? parsedQty <= 0 : parsedQty === 0)) {
       setCorrectError("Enter a non-zero whole-number adjustment. Use a minus sign to remove stock.");
       setCorrectErrorFieldId("adjustment-quantity");
       return;
@@ -930,9 +972,12 @@ function MovementHistory({ data }: { data: InventoryData }) {
       userId: data.userId,
       type: "adjust",
       qty: parsedQty,
+      riderId: correcting.type === "out" ? correcting.riderId : null,
+      correctsMovementId: correcting.id,
+      cancelsDispatch: goodsNeverLeft,
       reference: correcting.reference,
       destination: null,
-      note: `Correction of ${movementLabel(correcting.type)} ${formatQuantity(signedQty(correcting))} ${itemById.get(correcting.itemId)?.unit ?? "pieces"} on ${new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(movementEntryTime(correcting)))}. Reason: ${reason.trim()}\n[correction:${correcting.id}]`,
+      note: `${goodsNeverLeft ? "Goods never left" : `Correction of ${movementLabel(correcting.type)} ${formatQuantity(signedQty(correcting))} ${itemById.get(correcting.itemId)?.unit ?? "pieces"} on ${new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" }).format(new Date(movementEntryTime(correcting)))}`}. Reason: ${reason.trim()}\n[correction:${correcting.id}]`,
       createdAt: deviceTime,
       deviceTime,
       syncStatus: "pending",
@@ -974,6 +1019,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
     <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between"><div><p className="text-sm font-medium text-primary">Movement log</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">History</h1><p className="mt-1.5 text-sm text-muted">All movements, newest first. Corrections are added as new entries.</p></div><ExportButtons title="Movement history" subtitle={`Filtered movements${fromDate || toDate ? ` · ${fromDate || "earliest"} to ${toDate || "latest"}` : " · All dates"}`} filename={`history-${fromDate || "all"}-${toDate || "dates"}`} columns={historyExportColumns} groups={toHistoryExportGroups(visibleRows)} loadGroups={loadFilteredHistoryForExport} /></div>
     {(data.error || historyError) && <div className="mt-5"><ActionFeedback kind="error" message={historyError || data.error} details={historyError ? historyErrorDetail || undefined : data.errorDetail || undefined} onDismiss={historyError ? () => { setHistoryError(""); setHistoryErrorDetail(""); } : data.dismissError} actionLabel={data.error || historyError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : historyError && data.online ? () => setPage((current) => current) : undefined} /></div>}
     {correctMessage && <div className="mt-5"><ActionFeedback kind={correctMessageKind} message={correctMessage} onDismiss={() => setCorrectMessage("")} /></div>}
+    {correctError && !correcting && <div className="mt-5"><ActionFeedback kind="error" message={correctError} details={correctErrorDetail || undefined} onDismiss={() => { setCorrectError(""); setCorrectErrorDetail(""); }} /></div>}
     {queueCount > 0 && <p className="mt-4 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{queueCount} saved movement{queueCount === 1 ? "" : "s"} waiting to upload</p>}
 
     <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
@@ -988,8 +1034,8 @@ function MovementHistory({ data }: { data: InventoryData }) {
         <button type="button" aria-expanded={moreFiltersOpen} onClick={() => setMoreFiltersOpen((open) => !open)} className={`min-h-11 rounded-xl px-4 text-sm font-medium transition ${itemFilter || typeFilter === "adjust" ? "bg-blue-100 text-primary-dark" : "border border-border bg-white text-slate-700 hover:bg-surface"}`}>{moreFiltersOpen ? "Fewer filters" : "More filters"}</button>
       </div>
       {dateFilterOpen && <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <div><label htmlFor="history-from" className="mb-1.5 block text-xs font-semibold text-muted">From</label><input id="history-from" aria-label="From date" type="date" value={fromDate} max={toDate || undefined} onChange={(event) => { setFromDate(event.target.value); setPage(0); }} className="h-11 w-full rounded-xl border border-border px-3 text-sm text-foreground outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
-        <div><label htmlFor="history-to" className="mb-1.5 block text-xs font-semibold text-muted">To</label><input id="history-to" aria-label="To date" type="date" value={toDate} min={fromDate || undefined} onChange={(event) => { setToDate(event.target.value); setPage(0); }} className="h-11 w-full rounded-xl border border-border px-3 text-sm text-foreground outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+        <div><label htmlFor="history-from" className="mb-1.5 block text-xs font-semibold text-muted">From</label><input id="history-from" aria-label="From date" type="date" autoComplete="off" value={fromDate} max={toDate || undefined} onChange={(event) => { setFromDate(event.target.value); setPage(0); }} className="h-11 w-full rounded-xl border border-border px-3 text-sm text-foreground outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+        <div><label htmlFor="history-to" className="mb-1.5 block text-xs font-semibold text-muted">To</label><input id="history-to" aria-label="To date" type="date" autoComplete="off" value={toDate} min={fromDate || undefined} onChange={(event) => { setToDate(event.target.value); setPage(0); }} className="h-11 w-full rounded-xl border border-border px-3 text-sm text-foreground outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
       </div>}
       {moreFiltersOpen && <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <div className="relative"><select aria-label="Filter by product" value={itemFilter} onChange={(event) => { setItemFilter(event.target.value); setPage(0); }} className="h-11 w-full appearance-none rounded-xl border border-border bg-white px-3 pr-9 text-sm outline-none focus:border-primary"><option value="">All products</option>{clientItems.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-muted" /></div>
@@ -1015,7 +1061,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
                 <td className="px-5 py-4 text-sm text-muted">{row.riderId ? riderById.get(row.riderId)?.name ?? "Rider" : "—"}</td>
                 <td className="max-w-64 px-5 py-4"><p className="truncate text-sm text-foreground">{row.type === "adjust" ? "—" : row.reference || "No reference"}</p>{row.destination && <p className="mt-1 truncate text-xs text-muted">To {row.destination}</p>}{row.type === "adjust" && row.note && <p className="mt-1 whitespace-pre-wrap break-words text-xs text-muted">{correctionDescription(row)}</p>}</td>
                 <td className="whitespace-nowrap px-5 py-4 text-sm text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(row)))}</td>
-                <td className="px-5 py-4 text-right"><button type="button" onClick={() => openCorrection(row)} className="min-h-9 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></td>
+                <td className="px-5 py-4 text-right"><button type="button" onClick={() => openCorrection(row)} className="min-h-9 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button>{row.type === "out" && row.riderId && row.runId && outStillWithRider(row) > 0 && <button type="button" onClick={() => openGoodsNeverLeft(row)} className="mt-1 min-h-9 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Goods never left</button>}</td>
               </tr>;
             })}</tbody>
           </table>
@@ -1027,7 +1073,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           const typeTone = row.type === "in" ? "bg-blue-50 text-primary" : row.type === "out" ? "bg-slate-100 text-slate-700" : "bg-indigo-50 text-indigo-700";
           return <li key={row.id} className="px-4 py-4">
             <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item?.name ?? "Item"}</p>{wasCorrected(row) && <span className="mt-1 inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">Corrected</span>}<p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{row.type !== "adjust" && row.reference ? ` / ${row.reference}` : ""}{row.riderId ? ` · ${riderById.get(row.riderId)?.name ?? "Rider"}` : ""}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${typeTone}`}>{movementLabel(row.type)}</span></div>
-            <div className="mt-3 flex items-center justify-between gap-3"><div><p className={`text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)} <span className="text-xs font-medium text-muted">{item?.unit ?? ""}</span></p><p className="mt-1 text-[11px] text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(row)))}{row.destination ? ` / To ${row.destination}` : ""}</p></div><button type="button" onClick={() => openCorrection(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button></div>
+            <div className="mt-3 flex items-center justify-between gap-3"><div><p className={`text-sm font-semibold ${impact >= 0 ? "text-primary" : "text-slate-700"}`}>{impact > 0 ? "+" : ""}{formatQuantity(impact)} <span className="text-xs font-medium text-muted">{item?.unit ?? ""}</span></p><p className="mt-1 text-[11px] text-muted">{new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(movementEntryTime(row)))}{row.destination ? ` / To ${row.destination}` : ""}</p></div><button type="button" onClick={() => openCorrection(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary transition hover:bg-surface">Correct</button>{row.type === "out" && row.riderId && row.runId && outStillWithRider(row) > 0 && <button type="button" onClick={() => openGoodsNeverLeft(row)} className="min-h-9 shrink-0 rounded-lg border border-border px-3 text-xs font-semibold text-primary">Goods never left</button>}</div>
             {row.syncStatus && row.syncStatus !== "synced" && <p className={`mt-2 text-xs ${row.syncStatus === "failed" ? "text-error" : "text-blue-800"}`}>{row.syncStatus === "failed" ? "Couldn't upload" : "Waiting to upload"}</p>}
             {row.type === "adjust" && row.note && <p className="mt-2 whitespace-pre-wrap break-words text-xs text-muted">{correctionDescription(row)}</p>}
           </li>;
@@ -1037,15 +1083,15 @@ function MovementHistory({ data }: { data: InventoryData }) {
       {!fetching && hasMore && <div className="border-t border-border p-4 text-center"><button type="button" onClick={() => setPage((current) => current + 1)} className="min-h-10 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface">Load older movements</button></div>}
     </section>
 
-    {correcting && <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/40 p-0 sm:items-center sm:p-4" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !correctingBusy) setCorrecting(null); }}>
-      <section role="dialog" aria-modal="true" aria-labelledby="correction-title" className="w-full max-w-lg rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6">
-        <div className="flex items-start justify-between gap-4"><div><p className="text-sm font-medium text-primary">History correction</p><h2 id="correction-title" className="mt-1 text-xl font-semibold tracking-tight text-foreground">Add an adjustment</h2><p className="mt-1 text-sm text-muted">The original entry stays in history. This adds a new stock adjustment.</p></div><button type="button" aria-label="Close correction" onClick={() => setCorrecting(null)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface"><X size={18} /></button></div>
+    {correcting && <div className="fixed inset-0 z-50 flex h-[100dvh] items-end justify-center overflow-y-auto overscroll-contain bg-slate-950/40 p-0 sm:items-center sm:p-4" role="presentation" onClick={(event) => { if (event.target === event.currentTarget && !correctingBusy) setCorrecting(null); }}>
+      <section role="dialog" aria-modal="true" aria-labelledby="correction-title" className="my-auto max-h-[calc(100dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-full min-w-0 max-w-lg overflow-y-auto overscroll-contain rounded-t-3xl bg-white p-5 shadow-2xl sm:rounded-2xl sm:p-6">
+        <div className="flex items-start justify-between gap-4"><div><p className="text-sm font-medium text-primary">History correction</p><h2 id="correction-title" className="mt-1 text-xl font-semibold tracking-tight text-foreground">{goodsNeverLeft ? "Goods never left" : "Add an adjustment"}</h2><p className="mt-1 text-sm text-muted">{goodsNeverLeft ? "Restore the remaining goods to stock and clear them from this rider. A reason is required." : "The original entry stays in history. This adds a new stock adjustment."}</p></div><button type="button" aria-label="Close correction" onClick={() => setCorrecting(null)} className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-surface"><X size={18} /></button></div>
         <form onSubmit={saveCorrection} className="mt-5 space-y-4">
           <div className="rounded-xl border border-border bg-surface px-4 py-3"><p className="text-sm font-semibold text-foreground">{itemById.get(correcting.itemId)?.name ?? "Item"}</p><p className="mt-1 text-xs text-muted">{clientById.get(itemById.get(correcting.itemId)?.clientId ?? "")?.name ?? "Client"} · Original movement: {correcting.type} {formatQuantity(correcting.qty)}</p></div>
-          <div><label htmlFor="adjustment-quantity" className="mb-2 block text-sm font-semibold text-foreground">Adjustment quantity</label><input id="adjustment-quantity" type="number" step="1" inputMode="text" value={adjustQty} onChange={(event) => { const next = event.target.value; if (next === "" || next === "-" || /^-?\d+$/.test(next)) setAdjustQty(next); }} placeholder="Use a minus sign to remove stock" className="h-12 w-full rounded-xl border border-border px-4 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" required /><p className="mt-1.5 text-xs text-muted">Use whole numbers only. Positive adds stock; negative removes stock. The original movement’s reversal is prefilled.</p></div>
-          <div><label htmlFor="correction-reason" className="mb-2 block text-sm font-semibold text-foreground">Reason <span className="text-error">*</span></label><textarea id="correction-reason" value={reason} onChange={(event) => setReason(event.target.value)} rows={3} maxLength={500} placeholder="Explain why this adjustment is needed" className="w-full resize-y rounded-xl border border-border px-4 py-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" required /></div>
-          {correctError && <ActionFeedback kind="error" message={correctError} details={correctErrorDetail || undefined} fieldId={correctErrorFieldId} onDismiss={() => { setCorrectError(""); setCorrectErrorDetail(""); setCorrectErrorFieldId(undefined); }} />}
-          <div className="flex gap-3 pt-1"><button type="button" disabled={correctingBusy} onClick={() => setCorrecting(null)} className="min-h-12 flex-1 rounded-xl border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-surface">Cancel</button><button type="submit" disabled={correctingBusy || !reason.trim() || !adjustQty} className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:bg-slate-300">{correctingBusy && <LoaderCircle size={17} className="animate-spin" />} Save adjustment</button></div>
+          <div><label htmlFor="adjustment-quantity" className="mb-2 block text-sm font-semibold text-foreground">{goodsNeverLeft ? "Quantity to restore" : "Adjustment quantity"}</label><div className="flex gap-2">{!goodsNeverLeft && <button type="button" aria-label="Toggle adjustment sign" onClick={() => setAdjustQty((current) => current.startsWith("-") ? current.slice(1) : `-${current}`)} className="min-h-12 min-w-12 rounded-xl border border-border text-base font-semibold">±</button>}<input id="adjustment-quantity" type="text" inputMode="numeric" autoComplete="off" value={adjustQty} onChange={(event) => { const next = event.target.value; if (goodsNeverLeft ? /^\d*$/.test(next) : next === "" || next === "-" || /^-?\d+$/.test(next)) setAdjustQty(next); }} placeholder={goodsNeverLeft ? "Remaining quantity" : "Use a minus sign to remove stock"} aria-invalid={Boolean(correctErrorFieldId === "adjustment-quantity")} className={`h-12 w-full min-w-0 rounded-xl border px-4 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100 ${correctErrorFieldId === "adjustment-quantity" ? "border-error ring-red-100" : "border-border"}`} required /></div>{correctErrorFieldId === "adjustment-quantity" && <p className="mt-1.5 text-sm text-error" role="alert">{correctError}</p>}<p className="mt-1.5 text-xs text-muted">{goodsNeverLeft ? "This restores the goods and removes them from the rider’s outstanding quantity." : "Use whole numbers only. Positive adds stock; negative removes stock. The original movement’s reversal is prefilled."}</p></div>
+          <div><label htmlFor="correction-reason" className="mb-2 block text-sm font-semibold text-foreground">Reason <span className="text-error">*</span></label><textarea id="correction-reason" autoComplete="off" value={reason} onChange={(event) => setReason(event.target.value)} rows={3} maxLength={500} placeholder="Explain why this adjustment is needed" aria-invalid={Boolean(correctErrorFieldId === "correction-reason")} className={`w-full min-w-0 resize-y rounded-xl border px-4 py-3 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100 ${correctErrorFieldId === "correction-reason" ? "border-error ring-red-100" : "border-border"}`} required />{correctErrorFieldId === "correction-reason" && <p className="mt-1.5 text-sm text-error" role="alert">{correctError}</p>}</div>
+          {correctError && !correctErrorFieldId && <ActionFeedback kind="error" message={correctError} details={correctErrorDetail || undefined} onDismiss={() => { setCorrectError(""); setCorrectErrorDetail(""); }} />}
+          <div className="flex gap-3 pt-1"><button type="button" disabled={correctingBusy} onClick={() => setCorrecting(null)} className="min-h-12 flex-1 rounded-xl border border-border px-4 text-sm font-semibold text-slate-700 hover:bg-surface">Cancel</button><button type="submit" disabled={correctingBusy || !reason.trim() || !adjustQty} className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-not-allowed disabled:bg-slate-300">{correctingBusy && <LoaderCircle size={17} className="animate-spin" />} {goodsNeverLeft ? "Save cancellation" : "Save adjustment"}</button></div>
         </form>
       </section>
     </div>}

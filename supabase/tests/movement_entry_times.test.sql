@@ -1,4 +1,4 @@
--- Run with psql against local Supabase after migration 20261206000200.
+-- Run with psql against local Supabase after migration 20261206000300.
 -- The test rows are temporary and the transaction is rolled back.
 begin;
 
@@ -22,6 +22,9 @@ insert into public.clients (id, workspace_id, name)
 values ('77777777-7777-4777-8777-777777777778', '66666666-6666-4666-8666-666666666667', 'Other entry time client');
 insert into public.items (id, workspace_id, client_id, name, unit)
 values ('88888888-8888-4888-8888-888888888889', '66666666-6666-4666-8666-666666666667', '77777777-7777-4777-8777-777777777778', 'Other entry time product', 'pieces');
+insert into public.riders (id, workspace_id, name) values
+  ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', '66666666-6666-4666-8666-666666666666', 'Rider A'),
+  ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', '66666666-6666-4666-8666-666666666666', 'Rider B');
 
 insert into public.movements (id, workspace_id, item_id, user_id, type, qty, created_at, device_time)
 values
@@ -85,6 +88,73 @@ begin
     raise exception 'RLS leak: user read % movements from another business', other_workspace_rows;
   end if;
   raise notice 'PASS: security_invoker view exposes member movements and hides other businesses';
+end;
+$$;
+
+-- Validate wrong-rider returns and append-only cancellations at the database
+-- boundary. These inserts execute as the member, with movements UPDATE revoked.
+insert into public.movements (id, workspace_id, item_id, user_id, type, qty)
+values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'in', 10);
+insert into public.dispatch_runs (id, workspace_id, rider_id)
+values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb6', '66666666-6666-4666-8666-666666666666', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1');
+insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, run_id)
+values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'out', 3, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb6');
+insert into public.dispatch_run_lines (workspace_id, run_id, movement_id)
+values ('66666666-6666-4666-8666-666666666666', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb6', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2');
+insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, run_id)
+values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb7', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'out', 2, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb6');
+insert into public.dispatch_run_lines (workspace_id, run_id, movement_id)
+values ('66666666-6666-4666-8666-666666666666', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb6', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb7');
+-- Simulate an older reasoned +2 correction that has only the legacy note link.
+insert into public.movements (id, workspace_id, item_id, user_id, type, qty, note)
+values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb8', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'adjust', 2, E'Correction of Out -2 pieces. Reason: legacy test\n[correction:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb7]');
+
+do $$
+declare
+  balance numeric;
+begin
+  if has_table_privilege('authenticated', 'public.movements', 'UPDATE') then
+    raise exception 'Authenticated must not have UPDATE on movements';
+  end if;
+  if has_table_privilege('authenticated', 'public.dispatch_runs', 'UPDATE')
+     or has_table_privilege('authenticated', 'public.dispatch_run_lines', 'UPDATE') then
+    raise exception 'Authenticated must not have UPDATE on dispatch tables';
+  end if;
+
+  begin
+    insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, source_movement_id)
+    values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb3', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'return', 1, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2');
+    raise exception 'Wrong-rider Return unexpectedly succeeded';
+  exception when check_violation then
+    raise notice 'PASS: database rejects a Return from a different rider';
+  end;
+
+  insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, corrects_movement_id, cancels_dispatch, note)
+  values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb4', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'adjust', 3, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2', true, 'Goods never left. Reason: test');
+
+  begin
+    insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, source_movement_id)
+    values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb5', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'return', 1, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2');
+    raise exception 'Return after full cancellation unexpectedly succeeded';
+  exception when check_violation then
+    raise notice 'PASS: cancelled Out cannot be returned later';
+  end;
+
+  begin
+    insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, source_movement_id)
+    values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb9', '66666666-6666-4666-8666-666666666666', '88888888-8888-4888-8888-888888888888', '55555555-5555-4555-8555-555555555555', 'return', 1, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb7');
+    raise exception 'Return after a legacy linked +2 correction unexpectedly succeeded';
+  exception when check_violation then
+    raise notice 'PASS: legacy linked correction prevents a double-counting Return';
+  end;
+
+  select on_hand into balance from public.stock_levels
+   where workspace_id = '66666666-6666-4666-8666-666666666666'
+     and item_id = '88888888-8888-4888-8888-888888888888';
+  if balance <> 13 then
+    raise exception 'Expected stock 13 after receipt, Outs, and linked corrections; got %', balance;
+  end if;
+  raise notice 'PASS: Goods never left restores stock once and UPDATE remains revoked';
 end;
 $$;
 

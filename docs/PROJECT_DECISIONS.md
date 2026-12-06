@@ -15,6 +15,7 @@ This file records product, workflow, and database decisions for SJ Inventory. Up
 - The amount is typed on each dispatch line; it is not a price stored on a product.
 - A new client requires a first product, and both are saved together.
 - Movements are never edited or deleted. Correct a movement by adding a signed adjustment with a reason.
+- A positive adjustment linked to a rider Out also reduces that Out’s outstanding quantity, preventing a later Return from counting the same stock twice. For goods that never left, use the dedicated reasoned, insert-only “Goods never left” cancellation linked to the source Out.
 - Daily reports show Returned and Adjusted quantities so each closing balance reconciles to its opening balance and movements.
 - Close Day is a soft close: it records per-rider settlement, and later entries are marked “added after close”.
 - Roles are Manager, Inventory staff, and Call desk. The database enforces role permissions.
@@ -34,5 +35,6 @@ Multi-state **Locations (states)** is frozen and removed from the active plan. A
 - Phases C and D: tested by the user; requested fixes are complete in this work.
 - Phase E: complete; Home shows separate daily activity figures and on-hand totals grouped by unit.
 - Phase F: complete; Add product starts with an empty unit and has a guided placeholder, labels, and responsive layout.
+- Phase H: UI polish and linked dispatch cancellation are prepared. The local migration is `20261206000300_linked_dispatch_cancellations.sql`; it has not been applied to production. Local database execution is pending because the Docker engine was unavailable in this session.
 
 Keep this document current as work is completed and product decisions are made.

@@ -44,6 +44,8 @@ export interface LocalMovement {
   runId?: string | null;
   amountNaira?: number | null;
   sourceMovementId?: string | null;
+  correctsMovementId?: string | null;
+  cancelsDispatch?: boolean;
   qty: number;
   reference: string | null;
   destination: string | null;
