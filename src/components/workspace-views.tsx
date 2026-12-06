@@ -296,6 +296,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(today);
   const byItem = new Map(data.items.map((item) => [item.id, item]));
   const byClient = new Map(data.clients.map((client) => [client.id, client]));
+  const homeClientCount = new Set(data.clients.map((client) => client.id)).size;
   const byRider = new Map(data.riders.map((rider) => [rider.id, rider]));
   const localToday = data.movements.filter((row) => (!data.online || !row.includedInBase) && new Date(row.createdAt).toDateString() === today.toDateString());
   const combinedToday = [...todayRows, ...localToday.filter((row) => !todayRows.some((serverRow) => serverRow.id === row.id))];
@@ -359,9 +360,9 @@ function HomeDashboard({ data }: { data: InventoryData }) {
 
   return <>
     <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
-    <section className="mt-5 grid gap-3 sm:grid-cols-2"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800">Dispatch goods</Link><Link href="/receive" className="flex min-h-14 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Receive goods</Link></section>
+    <section className="mt-5"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800 sm:w-fit sm:px-8">Dispatch goods</Link></section>
     {(data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel={data.error || metricError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : () => window.dispatchEvent(new Event("sj-inventory-updated"))} /></div>}
-    <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Still with riders</p><p>{formatQuantity(stillWithRiders)}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
+    <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Still with riders</p><p>{formatQuantity(stillWithRiders)}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients · {homeClientCount} {homeClientCount === 1 ? "client" : "clients"}</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
 
     <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.9fr)]">
       <section className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
@@ -369,7 +370,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
         {lowStock.length ? <ul className="divide-y divide-border">{lowStock.slice(0, 8).map((item) => {
           const client = byClient.get(item.clientId);
           return <li key={item.id} className="flex items-center justify-between gap-4 px-5 py-3.5 sm:px-6"><div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item.name}</p><p className="mt-0.5 truncate text-xs text-muted">{client?.name ?? "Client"} · Reorder at {formatQuantity(item.reorderLevel)}</p></div><span className="shrink-0 rounded-lg bg-amber-50 px-2.5 py-1.5 text-sm font-semibold text-warning">{formatQuantity(item.onHand)} {item.unit}</span></li>;
-        })}</ul> : data.items.length === 0 ? <div className="px-6 py-10 text-center"><span className="mx-auto flex size-11 items-center justify-center rounded-xl bg-blue-50 text-primary"><Boxes size={21} /></span><p className="mt-3 text-sm font-semibold text-foreground">No products yet</p><p className="mt-1 text-xs text-muted">Add a client business and its products to get started.</p><Link href="/record" className="mt-3 inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link></div> : <div className="px-6 py-10 text-center"><span className="mx-auto flex size-11 items-center justify-center rounded-xl bg-blue-50 text-primary"><Check size={21} /></span><p className="mt-3 text-sm font-semibold text-foreground">Stock levels look good</p><p className="mt-1 text-xs text-muted">No items are at or below their reorder level.</p></div>}
+        })}</ul> : data.items.length === 0 ? <div className="px-6 py-10 text-center"><span className="mx-auto flex size-11 items-center justify-center rounded-xl bg-blue-50 text-primary"><Boxes size={21} /></span><p className="mt-3 text-sm font-semibold text-foreground">No products yet</p><p className="mt-1 text-xs text-muted">Add a client business and its products to get started.</p><Link href="/receive" className="mt-3 inline-flex min-h-10 items-center justify-center rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link></div> : <div className="px-6 py-10 text-center"><span className="mx-auto flex size-11 items-center justify-center rounded-xl bg-blue-50 text-primary"><Check size={21} /></span><p className="mt-3 text-sm font-semibold text-foreground">Stock levels look good</p><p className="mt-1 text-xs text-muted">No items are at or below their reorder level.</p></div>}
       </section>
 
       <section className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
@@ -398,6 +399,7 @@ interface DailyRow {
   in: number;
   out: number;
   returned: number;
+  adjusted: number;
   closing: number;
 }
 
@@ -407,6 +409,7 @@ const reportColumns: ExportColumn[] = [
   { key: "in", header: "In", width: 14 },
   { key: "out", header: "Out", width: 14 },
   { key: "returned", header: "Returned", width: 14 },
+  { key: "adjusted", header: "Adjusted", width: 14 },
   { key: "closing", header: "Closing", width: 19 },
 ];
 
@@ -414,8 +417,19 @@ function dailyReportGroups(rows: DailyRow[]): ExportGroup[] {
   const grouped = new Map<string, ExportRow[]>();
   for (const row of rows) {
     const data = grouped.get(row.clientName) ?? [];
-    data.push({ item: `${row.itemName} (${row.unit})`, opening: row.opening, in: row.in, out: row.out, returned: row.returned, closing: row.closing });
+    data.push({ item: `${row.itemName} (${row.unit})`, opening: row.opening, in: row.in, out: row.out, returned: row.returned, adjusted: row.adjusted, closing: row.closing });
     grouped.set(row.clientName, data);
+  }
+  for (const [clientName, reportRows] of grouped) {
+    grouped.set(clientName, [...reportRows, {
+      item: "Totals",
+      opening: reportRows.reduce((sum, row) => sum + Number(row.opening), 0),
+      in: reportRows.reduce((sum, row) => sum + Number(row.in), 0),
+      out: reportRows.reduce((sum, row) => sum + Number(row.out), 0),
+      returned: reportRows.reduce((sum, row) => sum + Number(row.returned), 0),
+      adjusted: reportRows.reduce((sum, row) => sum + Number(row.adjusted), 0),
+      closing: reportRows.reduce((sum, row) => sum + Number(row.closing), 0),
+    }]);
   }
   return [...grouped.entries()].map(([name, groupedRows]) => ({ name, rows: groupedRows }));
 }
@@ -463,6 +477,7 @@ function DailyReports({ data }: { data: InventoryData }) {
             in: Number(row.in),
             out: Number(row.out),
             returned: Number(row.returned ?? 0),
+            adjusted: Number(row.adjust ?? 0),
             closing: Number(row.closing),
           })));
           if (result.data.length < 1000) break;
@@ -503,14 +518,16 @@ function DailyReports({ data }: { data: InventoryData }) {
         const totalOpening = clientRows.reduce((sum, row) => sum + row.opening, 0);
         const totalIn = clientRows.reduce((sum, row) => sum + row.in, 0);
         const totalOut = clientRows.reduce((sum, row) => sum + row.out, 0);
+        const totalReturned = clientRows.reduce((sum, row) => sum + row.returned, 0);
+        const totalAdjusted = clientRows.reduce((sum, row) => sum + row.adjusted, 0);
         const totalClosing = clientRows.reduce((sum, row) => sum + row.closing, 0);
         return <section key={group.name} className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
-          <div className="flex items-center justify-between gap-3 border-b border-border bg-surface px-4 py-4 sm:px-5"><div><h2 className="font-semibold text-primary-dark">{group.name}</h2><p className="mt-1 text-xs text-muted">{date} / {group.rows.length} {group.rows.length === 1 ? "item" : "items"}</p></div><span className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-primary-dark">Closing {formatQuantity(totalClosing)}</span></div>
-          <div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[720px] text-left text-sm"><thead className="bg-white text-xs uppercase tracking-wide text-muted"><tr>{["Item", "Opening", "In", "Out", "Returned", "Closing"].map((header) => <th key={header} className="px-5 py-3 font-semibold">{header}</th>)}</tr></thead><tbody className="divide-y divide-border">{clientRows.map((row) => <tr key={row.itemId} className="hover:bg-slate-50"><td className="px-5 py-3.5"><p className="font-medium text-foreground">{row.itemName}</p><p className="mt-0.5 text-xs text-muted">{row.unit}</p></td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.opening)}</td><td className="px-5 py-3.5 font-medium text-primary">{formatQuantity(row.in)}</td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.out)}</td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.returned)}</td><td className="px-5 py-3.5 font-semibold text-foreground">{formatQuantity(row.closing)}</td></tr>)}</tbody><tfoot className="border-t border-border bg-surface font-semibold text-primary-dark"><tr><td className="px-5 py-3.5">Total</td><td className="px-5 py-3.5">{formatQuantity(totalOpening)}</td><td className="px-5 py-3.5">{formatQuantity(totalIn)}</td><td className="px-5 py-3.5">{formatQuantity(totalOut)}</td><td className="px-5 py-3.5">{formatQuantity(clientRows.reduce((sum, row) => sum + row.returned, 0))}</td><td className="px-5 py-3.5">{formatQuantity(totalClosing)}</td></tr></tfoot></table></div>
+          <div className="flex items-center justify-between gap-3 border-b border-border bg-surface px-4 py-4 sm:px-5"><div><h2 className="font-semibold text-primary-dark">{group.name}</h2><p className="mt-1 text-xs text-muted">{date} / {clientRows.length} {clientRows.length === 1 ? "item" : "items"}</p></div><span className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-primary-dark">Closing {formatQuantity(totalClosing)}</span></div>
+          <div className="hidden overflow-x-auto md:block"><table className="w-full min-w-[900px] text-left text-sm"><thead className="bg-white text-xs uppercase tracking-wide text-muted"><tr>{["Item", "Opening", "In", "Out", "Returned", "Adjusted", "Closing"].map((header) => <th key={header} className="px-5 py-3 font-semibold">{header}</th>)}</tr></thead><tbody className="divide-y divide-border">{clientRows.map((row) => <tr key={row.itemId} className="hover:bg-slate-50"><td className="px-5 py-3.5"><p className="font-medium text-foreground">{row.itemName}</p><p className="mt-0.5 text-xs text-muted">{row.unit}</p></td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.opening)}</td><td className="px-5 py-3.5 font-medium text-primary">{formatQuantity(row.in)}</td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.out)}</td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.returned)}</td><td className="px-5 py-3.5 text-slate-700">{formatQuantity(row.adjusted)}</td><td className="px-5 py-3.5 font-semibold text-foreground">{formatQuantity(row.closing)}</td></tr>)}</tbody><tfoot className="border-t border-border bg-surface font-semibold text-primary-dark"><tr><td className="px-5 py-3.5">Totals</td><td className="px-5 py-3.5">{formatQuantity(totalOpening)}</td><td className="px-5 py-3.5">{formatQuantity(totalIn)}</td><td className="px-5 py-3.5">{formatQuantity(totalOut)}</td><td className="px-5 py-3.5">{formatQuantity(totalReturned)}</td><td className="px-5 py-3.5">{formatQuantity(totalAdjusted)}</td><td className="px-5 py-3.5">{formatQuantity(totalClosing)}</td></tr></tfoot></table></div>
           <ul className="divide-y divide-border md:hidden">{clientRows.map((row) => <li key={row.itemId} className="px-4 py-4">
             <div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{row.itemName}</p><p className="mt-1 text-xs text-muted">{row.unit}</p></div>
-            <div className="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-5"><div><p className="text-[10px] font-medium text-muted">Opening</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(row.opening)}</p></div><div><p className="text-[10px] font-medium text-muted">In</p><p className="mt-1 text-sm font-semibold text-primary">{formatQuantity(row.in)}</p></div><div><p className="text-[10px] font-medium text-muted">Out</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(row.out)}</p></div><div><p className="text-[10px] font-medium text-muted">Returned</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(row.returned)}</p></div><div><p className="text-[10px] font-medium text-muted">Closing</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(row.closing)}</p></div></div>
-          </li>)}<li className="bg-surface px-4 py-4"><p className="mb-3 text-sm font-semibold text-primary-dark">Totals</p><div className="grid grid-cols-4 gap-2"><div><p className="text-[10px] font-medium text-muted">Opening</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(totalOpening)}</p></div><div><p className="text-[10px] font-medium text-muted">In</p><p className="mt-1 text-sm font-semibold text-primary">{formatQuantity(totalIn)}</p></div><div><p className="text-[10px] font-medium text-muted">Out</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(totalOut)}</p></div><div><p className="text-[10px] font-medium text-muted">Closing</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(totalClosing)}</p></div></div></li></ul>
+            <div className="mt-4 grid grid-cols-3 gap-2 sm:grid-cols-3"><div><p className="text-[10px] font-medium text-muted">Opening</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(row.opening)}</p></div><div><p className="text-[10px] font-medium text-muted">In</p><p className="mt-1 text-sm font-semibold text-primary">{formatQuantity(row.in)}</p></div><div><p className="text-[10px] font-medium text-muted">Out</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(row.out)}</p></div><div><p className="text-[10px] font-medium text-muted">Returned</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(row.returned)}</p></div><div><p className="text-[10px] font-medium text-muted">Adjusted</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(row.adjusted)}</p></div><div><p className="text-[10px] font-medium text-muted">Closing</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(row.closing)}</p></div></div>
+          </li>)}<li className="bg-surface px-4 py-4"><p className="mb-3 text-sm font-semibold text-primary-dark">Totals</p><div className="grid grid-cols-3 gap-2"><div><p className="text-[10px] font-medium text-muted">Opening</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(totalOpening)}</p></div><div><p className="text-[10px] font-medium text-muted">In</p><p className="mt-1 text-sm font-semibold text-primary">{formatQuantity(totalIn)}</p></div><div><p className="text-[10px] font-medium text-muted">Out</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(totalOut)}</p></div><div><p className="text-[10px] font-medium text-muted">Returned</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(totalReturned)}</p></div><div><p className="text-[10px] font-medium text-muted">Adjusted</p><p className="mt-1 text-sm font-semibold text-slate-700">{formatQuantity(totalAdjusted)}</p></div><div><p className="text-[10px] font-medium text-muted">Closing</p><p className="mt-1 text-sm font-semibold text-foreground">{formatQuantity(totalClosing)}</p></div></div></li></ul>
         </section>;
       })}
     </div>
@@ -631,7 +648,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
 
   return <>
     <div><p className="text-sm font-medium text-primary">Inventory</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Stock</h1><p className="mt-1.5 text-sm text-muted">{stockAsOf} · {filtered.length} {filtered.length === 1 ? "item" : "items"} across {clientCount} {clientCount === 1 ? "client" : "clients"}</p></div>
-    <div className="mt-5 flex flex-col gap-3 sm:flex-row"><Link href="/receive" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowDownToLine size={18} /> Receive goods</Link><Link href="/record" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-slate-700 px-5 text-sm font-semibold text-white hover:bg-slate-800"><ArrowUpFromLine size={18} /> Dispatch goods</Link></div>
+    <div className="mt-5"><Link href="/receive" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowDownToLine size={18} /> Receive goods</Link></div>
     {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
     <section className="mt-5 flex flex-col gap-3 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5 md:flex-row md:items-center">
       <div className="relative min-w-0 md:flex-1"><Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search items..." aria-label="Search items" className="h-12 w-full rounded-xl border border-border pl-11 pr-4 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
