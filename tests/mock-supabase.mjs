@@ -4,9 +4,30 @@ const workspaceId = "11111111-1111-4111-8111-111111111111";
 const userId = "22222222-2222-4222-8222-222222222222";
 const clientId = "33333333-3333-4333-8333-333333333333";
 const itemId = "44444444-4444-4444-8444-444444444444";
+const riderId = "55555555-5555-4555-8555-555555555555";
+const runId = "66666666-6666-4666-8666-666666666666";
+const dispatchLineId = "77777777-7777-4777-8777-777777777777";
 const token = "e2e-access-token";
-const movements = [];
 const now = new Date();
+const movements = [{
+  id: "88888888-8888-4888-8888-888888888888",
+  workspace_id: workspaceId,
+  item_id: itemId,
+  user_id: userId,
+  type: "out",
+  qty: 3,
+  rider_id: riderId,
+  run_id: runId,
+  source_movement_id: null,
+  corrects_movement_id: null,
+  cancels_dispatch: false,
+  reference: null,
+  destination: "Asaba",
+  note: null,
+  created_at: now.toISOString(),
+  device_time: now.toISOString(),
+  entry_time: now.toISOString(),
+}];
 
 function itemBalance() {
   return movements.reduce((balance, row) => balance + (row.type === "in" ? Number(row.qty) : row.type === "out" ? -Number(row.qty) : Number(row.qty)), 0);
@@ -77,6 +98,15 @@ const server = http.createServer(async (request, response) => {
   if (table === "stock_levels") {
     const row = { workspace_id: workspaceId, client_id: clientId, item_id: itemId, on_hand: itemBalance() };
     return json(response, 200, url.searchParams.has("item_id") ? [row] : [row]);
+  }
+  if (table === "riders") return json(response, 200, [{ id: riderId, workspace_id: workspaceId, name: "Test Rider", active: true }]);
+  if (table === "dispatch_run_lines") return json(response, 200, [{ id: dispatchLineId, workspace_id: workspaceId, run_id: runId, movement_id: movements[0].id }]);
+  if (table === "dispatch_delivery_entry_times") return json(response, 200, []);
+  if (table === "movement_entry_times") {
+    const type = url.searchParams.get("type");
+    const item = url.searchParams.get("item_id");
+    const rows = movements.filter((row) => (!type || type === `eq.${row.type}`) && (!item || item === `eq.${row.item_id}`));
+    return json(response, 200, rows, { "content-range": `0-${Math.max(rows.length - 1, 0)}/*` });
   }
   if (table === "movements") {
     if (request.method === "POST") {

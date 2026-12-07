@@ -9,6 +9,7 @@ import { requireActiveSession } from "@/lib/auth-session";
 import { formatErrorDetails } from "@/lib/error-details";
 import { settlementForLine } from "@/lib/dispatch-settlement";
 import { createSettlementRequest, syncPendingSettlements } from "@/lib/settlement-sync";
+import { StaleDataNotice } from "@/components/stale-data-notice";
 
 type Movement = { id: string; workspace_id: string; item_id: string; user_id: string; type: "out" | "return" | "adjust"; qty: number; rider_id: string | null; run_id: string | null; source_movement_id: string | null; corrects_movement_id: string | null; note: string | null; destination: string | null; device_time: string | null; created_at: string };
 type OutMovement = Omit<Movement, "type"> & { type: "out" };
@@ -28,10 +29,11 @@ export function CloseDayPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [message, setMessage] = useState("");
 
   const refresh = useCallback(async () => {
-    setLoading(true); setError("");
+    setLoading(true); setError(""); setRefreshFailed(false);
     try {
       const session = await requireActiveSession(supabase);
       const cachedWorkspace = await inventoryDb.settings.get("workspaceId");
@@ -75,7 +77,7 @@ export function CloseDayPage() {
       setLines(nextLines); setMovements([...outRows.data as Movement[], ...allMovementsTyped]); setRiders((riderRows.data ?? []).map((rider) => ({ id: rider.id, name: rider.name })));
       setSelectedRider((current) => current || nextLines[0]?.riderId || "");
       setEdits((current) => Object.fromEntries(nextLines.map((line) => [line.id, current[line.id] ?? { returned: "0", correcting: false, returnCorrection: "0", deliveryCorrection: "", reason: "" }])));
-    } catch (cause) { setError(formatErrorDetails(cause)); }
+    } catch (cause) { setError(formatErrorDetails(cause)); setRefreshFailed(true); }
     finally { setLoading(false); }
   }, [supabase]);
 
@@ -143,9 +145,9 @@ export function CloseDayPage() {
   return <div className="mx-auto max-w-4xl">
     <Link href="/" className="text-sm font-semibold text-primary">← Home</Link>
     <div className="mt-3"><p className="text-sm font-medium text-primary">Daily operations</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Close day</h1><p className="mt-1.5 text-sm text-muted">Record what each rider returned and confirm what was delivered.</p></div>
-    {error && <p role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+    {refreshFailed && lines.length > 0 ? <StaleDataNotice onRetry={() => void refresh()} /> : error && <p role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
     {message && <p role="status" className="mt-4 rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">{message}</p>}
-    {loading ? <p role="status" className="mt-6 flex items-center gap-2 text-sm text-muted"><LoaderCircle size={17} className="animate-spin" />Loading dispatches…</p> : !lines.length ? <div className="mt-6 rounded-2xl border border-border bg-white p-6 text-sm text-muted">No dispatch lines are available to settle.</div> : <>
+    {loading && !lines.length ? <p role="status" className="mt-6 flex items-center gap-2 text-sm text-muted"><LoaderCircle size={17} className="animate-spin" />Loading dispatches…</p> : !lines.length ? <div className="mt-6 rounded-2xl border border-border bg-white p-6 text-sm text-muted">No dispatch lines are available to settle.</div> : <>
       <section className="mt-6 grid gap-3 sm:grid-cols-2">{riderCards.map((rider) => <button key={rider.id} type="button" onClick={() => setSelectedRider(rider.id)} className={`flex min-h-16 items-center justify-between rounded-xl border p-4 text-left ${selectedRider === rider.id ? "border-primary bg-blue-50" : "border-border bg-white"}`}><span className="flex items-center gap-3"><Truck size={19} className="text-primary" /><span><span className="block font-semibold">{rider.name}</span><span className="text-xs text-muted">{rider.count} dispatch {rider.count === 1 ? "line" : "lines"}</span></span></span><span className={`rounded-full px-3 py-1 text-xs font-semibold ${rider.open ? "bg-amber-50 text-amber-800" : "bg-emerald-50 text-emerald-800"}`}>{rider.open ? "Open" : "Settled"}</span></button>)}</section>
       <section className="mt-5 rounded-2xl border border-border bg-white p-4 sm:p-5"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">{riderCards.find((rider) => rider.id === selectedRider)?.name ?? "Rider"} dispatches</h2><button type="button" onClick={markAllDelivered} className="min-h-10 rounded-lg border border-primary px-3 text-sm font-semibold text-primary">Mark all delivered</button></div>
         <div className="mt-4 space-y-3">{selectedLines.map((line) => {

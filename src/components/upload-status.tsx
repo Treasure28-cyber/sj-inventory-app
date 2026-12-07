@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Clock3, RefreshCw, WifiOff } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type LocalMovement } from "@/lib/inventory-db";
@@ -16,6 +16,7 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
   const [online, setOnline] = useState(true);
   const [queue, setQueue] = useState<QueueState>({ count: 0, failed: false, detail: "" });
   const [busy, setBusy] = useState(false);
+  const retryLock = useRef(false);
 
   const refresh = useCallback(async () => {
     const storedWorkspace = await inventoryDb.settings.get("workspaceId");
@@ -29,11 +30,13 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
       : [];
     const waitingSettlements = settlements.filter((row) => row.syncStatus !== "synced");
     const failedSettlement = waitingSettlements.find((row) => row.syncStatus === "failed");
-    setQueue({ count: waiting.length + waitingSettlements.length, failed: failed.length > 0 || Boolean(failedSettlement), detail: failed[0]?.syncError ?? failedSettlement?.syncError ?? "" });
+    const nextQueue = { count: waiting.length + waitingSettlements.length, failed: failed.length > 0 || Boolean(failedSettlement), detail: failed[0]?.syncError ?? failedSettlement?.syncError ?? "" };
+    setQueue((current) => current.count === nextQueue.count && current.failed === nextQueue.failed && current.detail === nextQueue.detail ? current : nextQueue);
   }, []);
 
   const retry = useCallback(async () => {
-    if (!navigator.onLine || busy) return;
+    if (!navigator.onLine || retryLock.current) return;
+    retryLock.current = true;
     setBusy(true);
     try {
       const [session, storedWorkspace] = await Promise.all([
@@ -43,13 +46,13 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
       const result = await syncPendingMovements(supabase, { workspaceId: storedWorkspace.value, userId: session.user.id }, () => {});
       const settlementResult = await syncPendingSettlements(supabase, storedWorkspace.value);
       await refresh();
-      window.dispatchEvent(new Event("sj-inventory-updated"));
+      if (result.synced + settlementResult.synced > 0) window.dispatchEvent(new Event("sj-inventory-updated"));
       if (result.failed || settlementResult.failed) setQueue((current) => ({ ...current, failed: true, detail: result.errors[0] ?? settlementResult.errors[0] ?? current.detail }));
     } catch (error) {
       if (redirectToSignIn(error)) return;
       setQueue((current) => ({ ...current, failed: true, detail: formatErrorDetails(error) }));
-    } finally { setBusy(false); }
-  }, [busy, refresh, supabase]);
+    } finally { retryLock.current = false; setBusy(false); }
+  }, [refresh, supabase]);
 
   useEffect(() => {
     const updateOnline = () => { setOnline(navigator.onLine); if (navigator.onLine) void retry(); };

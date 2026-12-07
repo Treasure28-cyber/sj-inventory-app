@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Fragment, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ArrowDownToLine,
   ArrowLeftRight,
@@ -18,6 +18,7 @@ import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedClient, type CachedItem, type CachedRider, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements } from "@/lib/movement-sync";
 import { ActionFeedback } from "@/components/action-feedback";
+import { StaleDataNotice } from "@/components/stale-data-notice";
 import { playActionFeedback } from "@/lib/action-feedback";
 import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation";
 import { correctionMatchesSource } from "@/lib/rider-balance";
@@ -115,6 +116,7 @@ function useInventorySnapshot() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [errorDetail, setErrorDetail] = useState("");
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [sessionInvalid, setSessionInvalid] = useState(false);
   const dismissError = useCallback(() => { setError(""); setErrorDetail(""); }, []);
   const invalidateSession = useCallback((cause: unknown) => {
@@ -220,6 +222,7 @@ function useInventorySnapshot() {
     setRiders(nextRiders);
     setUserId(session.user.id);
     setSessionInvalid(false);
+    setRefreshFailed(false);
     setOnline(true);
     setError(queueSyncResult.failed ? "Couldn't upload, tap to try again." : "");
     if (!queueSyncResult.failed) setErrorDetail("");
@@ -236,7 +239,7 @@ function useInventorySnapshot() {
           } catch (error) {
             if (alive && invalidateSession(error)) return;
             await refreshLocal();
-            if (alive) { setError("Couldn't load the latest data. Showing saved data from this phone."); setErrorDetail(formatErrorDetails(error)); }
+            if (alive) { setRefreshFailed(true); setError("Couldn't load the latest data. Showing saved data from this phone."); setErrorDetail(formatErrorDetails(error)); }
           }
         } else {
           const cachedWorkspace = await inventoryDb.settings.get("workspaceId");
@@ -244,7 +247,7 @@ function useInventorySnapshot() {
           if (!cachedWorkspace) setError("Connect once to load your saved inventory for offline use.");
         }
       } catch (error) {
-        if (alive && !invalidateSession(error)) { setError(navigator.onLine ? "Couldn't load the latest data. Try again." : "Showing saved data from this phone."); setErrorDetail(formatErrorDetails(error)); }
+        if (alive && !invalidateSession(error)) { setRefreshFailed(true); setError(navigator.onLine ? "Couldn't load the latest data. Try again." : "Showing saved data from this phone."); setErrorDetail(formatErrorDetails(error)); }
       } finally {
         if (alive) setLoading(false);
       }
@@ -255,13 +258,14 @@ function useInventorySnapshot() {
         return;
       }
       setOnline(true);
-      void refreshOnline().catch((error) => { if (!invalidateSession(error)) { setError("Couldn't load the latest data. Showing saved data from this phone."); setErrorDetail(formatErrorDetails(error)); } });
+      void refreshOnline().catch((error) => { if (!invalidateSession(error)) { setRefreshFailed(true); setError("Couldn't load the latest data. Showing saved data from this phone."); setErrorDetail(formatErrorDetails(error)); } });
     };
     const handleOffline = () => setOnline(false);
     const handleLocalUpdate = () => {
       if (navigator.onLine) void refreshOnline().catch(async (error) => {
         if (!invalidateSession(error)) {
           await refreshLocal();
+          setRefreshFailed(true);
           setError("Couldn't load the latest data. Try again."); setErrorDetail(formatErrorDetails(error));
         }
       });
@@ -285,7 +289,7 @@ function useInventorySnapshot() {
   useEffect(() => {
     if (!online || !hasPendingMovements) return;
     const retryTimer = window.setInterval(() => {
-      void refreshOnline().catch((error) => { if (!invalidateSession(error)) { setError("Couldn't upload, tap to try again."); setErrorDetail(formatErrorDetails(error)); } });
+      void refreshOnline().catch((error) => { if (!invalidateSession(error)) { setRefreshFailed(true); setError("Couldn't upload, tap to try again."); setErrorDetail(formatErrorDetails(error)); } });
     }, 30_000);
     return () => window.clearInterval(retryTimer);
   }, [hasPendingMovements, invalidateSession, online, refreshOnline]);
@@ -299,7 +303,7 @@ function useInventorySnapshot() {
     return items.map((item) => ({ ...item, onHand: item.onHand + (localDelta.get(item.id) ?? 0) }));
   }, [items, movements]);
 
-  return { supabase, clients, items: visibleItems, riders, movements, workspaceId, userId, online, loading, error, errorDetail, dismissError, refreshLocal, refreshOnline, sessionInvalid, invalidateSession };
+  return { supabase, clients, items: visibleItems, riders, movements, workspaceId, userId, online, loading, error, errorDetail, refreshFailed, dismissError, refreshLocal, refreshOnline, sessionInvalid, invalidateSession };
 }
 
 export function WorkspaceViews({ section }: { section: Section }) {
@@ -330,6 +334,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const [riderBalanceConfirmed, setRiderBalanceConfirmed] = useState(false);
   const [metricError, setMetricError] = useState("");
   const [metricErrorDetail, setMetricErrorDetail] = useState("");
+  const [metricRefreshKey, setMetricRefreshKey] = useState(0);
   const today = new Date();
   const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(today);
   const byItem = new Map(data.items.map((item) => [item.id, item]));
@@ -350,8 +355,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
     .sort(compareMovementEntryTime).slice(0, 5);
 
   useEffect(() => {
-    if (!workspaceId || !online) { setRiderBalanceConfirmed(false); return; }
-    setRiderBalanceConfirmed(false);
+    if (!workspaceId) { setRiderBalanceConfirmed(false); return; }
+    if (!online) return;
     let alive = true;
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
@@ -430,19 +435,25 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           setRiderBalanceConfirmed(false); setTodayRows([]); setRecentRows([]); setRiderRows([]);
           setMetricError("Please sign in again."); setMetricErrorDetail(formatErrorDetails(error));
         } else if (alive) {
-          setRiderBalanceConfirmed(false); setTodayRows([]); setRecentRows([]); setRiderRows([]);
           setMetricError("Couldn’t load today’s movements. Showing saved entries from this phone."); setMetricErrorDetail(formatErrorDetails(error));
         }
       }
     };
     void load();
     return () => { alive = false; };
-  }, [invalidateSession, online, sessionInvalid, supabase, workspaceId]);
+  }, [invalidateSession, metricRefreshKey, online, sessionInvalid, supabase, workspaceId]);
+
+  const hasHomeData = Boolean(data.items.length || data.movements.length || todayRows.length || recentRows.length || riderRows.length);
+  const showingStaleData = hasHomeData && (data.refreshFailed || Boolean(metricError && !sessionInvalid));
+  const retryHome = () => {
+    if (data.refreshFailed) void data.refreshOnline().catch(() => {});
+    if (metricError) setMetricRefreshKey((key) => key + 1);
+  };
 
   return <>
     <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
     <section className="mt-5 flex flex-wrap gap-3"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800 sm:px-8">Dispatch goods</Link><Link href="/settlements" className="flex min-h-14 items-center justify-center rounded-xl border border-primary bg-white px-4 text-sm font-semibold text-primary hover:bg-blue-50 sm:px-8">Close day</Link></section>
-    {(data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel={data.error || metricError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : () => window.dispatchEvent(new Event("sj-inventory-updated"))} /></div>}
+    {showingStaleData ? <StaleDataNotice onRetry={retryHome} /> : (data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel="Try again" onAction={data.error ? () => void data.refreshOnline().catch(() => {}) : () => setMetricRefreshKey((key) => key + 1)} /></div>}
     <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-5"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Delivered today</p><p>{riderBalanceConfirmed ? formatQuantity(deliveredToday) : "Cannot confirm deliveries"}</p></div><div><p>Still with riders</p><p>{riderBalanceConfirmed ? formatQuantity(stillWithRiders) : "Cannot confirm what is still out"}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients · {homeClientCount} {homeClientCount === 1 ? "client" : "clients"}</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
 
     <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.9fr)]">
@@ -512,13 +523,18 @@ function DailyReports({ data }: { data: InventoryData }) {
   const [reportError, setReportError] = useState("");
   const [reportErrorDetail, setReportErrorDetail] = useState("");
   const [requestKey, setRequestKey] = useState(0);
+  const reportQuery = useRef("");
 
   useEffect(() => {
     let alive = true;
     const load = async () => {
       if (!workspaceId) return;
-      if (!online) {
+      const signature = `${workspaceId}:${date}:${clientFilter}`;
+      if (reportQuery.current !== signature) {
+        reportQuery.current = signature;
         setRows([]);
+      }
+      if (!online) {
         setReportError("Connect to load this report.");
         return;
       }
@@ -568,7 +584,6 @@ function DailyReports({ data }: { data: InventoryData }) {
         if (alive) setRows(buildDailyReportRows(products, movements, date, deliveries));
       } catch (error) {
         if (alive) {
-          setRows([]);
           if (invalidateSession(error) || sessionInvalid) {
             setReportError("Please sign in again.");
             setReportErrorDetail(formatErrorDetails(error));
@@ -586,12 +601,17 @@ function DailyReports({ data }: { data: InventoryData }) {
   }, [clientFilter, clients, date, invalidateSession, items, online, requestKey, sessionInvalid, supabase, workspaceId]);
 
   const groups = useMemo(() => dailyReportGroups(rows), [rows]);
+  const showingStaleData = rows.length > 0 && (data.refreshFailed || Boolean(reportError && !sessionInvalid));
+  const retryReport = () => {
+    if (data.refreshFailed) void data.refreshOnline().catch(() => {});
+    if (reportError) setRequestKey((key) => key + 1);
+  };
   const filename = `daily-closing-${date}${clientFilter ? `-${data.clients.find((client) => client.id === clientFilter)?.name ?? "client"}` : ""}`
     .toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/-+/g, "-");
 
   return <>
     <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><p className="text-sm font-medium text-primary">Reports</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">End-of-day summary</h1><p className="mt-1.5 text-sm text-muted">Opening, incoming, outgoing, returns, adjustments, and closing stock by client.</p></div><ExportButtons title="Daily closing report" subtitle={`Date: ${date}`} filename={filename} columns={reportColumns} groups={groups} disabled={loading || Boolean(reportError)} /></div>
-    {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
+    {showingStaleData ? <StaleDataNotice onRetry={retryReport} /> : data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline().catch(() => {})} /></div>}
     <section className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5">
       <div className="grid gap-3 sm:grid-cols-[220px_minmax(220px,1fr)_auto] sm:items-end">
         <div><label htmlFor="report-date" className="mb-2 block text-xs font-semibold uppercase tracking-wide text-muted">Report date</label><input id="report-date" type="date" autoComplete="off" value={date} onChange={(event) => setDate(event.target.value)} className="h-12 w-full rounded-xl border border-border px-3 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
@@ -599,7 +619,7 @@ function DailyReports({ data }: { data: InventoryData }) {
         <button type="button" onClick={() => setRequestKey((key) => key + 1)} disabled={loading} className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl border border-border px-4 text-sm font-semibold text-primary hover:bg-surface disabled:opacity-60">{loading ? <LoaderCircle size={16} className="animate-spin" /> : <Search size={16} />} Refresh</button>
       </div>
     </section>
-    {reportError && <div className="mt-5"><ActionFeedback kind="error" message={reportError} details={reportErrorDetail || undefined} onDismiss={() => { setReportError(""); setReportErrorDetail(""); }} actionLabel={data.online ? "Try again" : undefined} onAction={data.online ? () => setRequestKey((key) => key + 1) : undefined} /></div>}
+    {reportError && !showingStaleData && <div className="mt-5"><ActionFeedback kind="error" message={reportError} details={reportErrorDetail || undefined} onDismiss={() => { setReportError(""); setReportErrorDetail(""); }} actionLabel="Try again" onAction={() => setRequestKey((key) => key + 1)} /></div>}
     <div className="mt-5 space-y-5">
       {groups.map((group) => {
         const clientRows = rows.filter((row) => row.clientName === group.name);
@@ -811,6 +831,9 @@ function MovementHistory({ data }: { data: InventoryData }) {
   const [fetching, setFetching] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [historyErrorDetail, setHistoryErrorDetail] = useState("");
+  const [historyRequestKey, setHistoryRequestKey] = useState(0);
+  const movementsRef = useRef(movements);
+  movementsRef.current = movements;
   const [filtersClearedMessage, setFiltersClearedMessage] = useState("");
   const [correcting, setCorrecting] = useState<MovementRow | null>(null);
   const [goodsNeverLeft, setGoodsNeverLeft] = useState(false);
@@ -856,7 +879,6 @@ function MovementHistory({ data }: { data: InventoryData }) {
       setFetching(true);
       setHistoryError("");
       setHistoryErrorDetail("");
-      if (page === 0) setRows([]);
       try {
         let fetched: MovementRow[] = [];
         let nextHasMore = false;
@@ -881,10 +903,10 @@ function MovementHistory({ data }: { data: InventoryData }) {
           nextHasMore = remote.length === 100;
           await inventoryDb.movements.bulkPut(fetched as LocalMovement[]);
         } else {
-          fetched = movements;
+          fetched = movementsRef.current;
           nextHasMore = false;
         }
-        const queued = movements.filter((movement) => movement.syncStatus !== "synced");
+        const queued = movementsRef.current.filter((movement) => movement.syncStatus !== "synced");
         const ids = new Set(fetched.map((row) => row.id));
         fetched = [...fetched, ...queued.filter((row) => !ids.has(row.id))]
           .sort(compareMovementEntryTime);
@@ -907,7 +929,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
           } else {
             setHistoryError("Couldn’t load the latest history. Showing saved entries from this phone.");
             setHistoryErrorDetail(formatErrorDetails(error));
-            setRows([...movements].sort(compareMovementEntryTime));
+            setRows((current) => current.length ? current : [...movementsRef.current].sort(compareMovementEntryTime));
           }
           setHasMore(false);
         }
@@ -917,7 +939,17 @@ function MovementHistory({ data }: { data: InventoryData }) {
     };
     void load();
     return () => { active = false; };
-  }, [fromDate, invalidateSession, itemFilter, movements, online, page, sessionInvalid, supabase, toDate, typeFilter, workspaceId]);
+  }, [fromDate, historyRequestKey, invalidateSession, itemFilter, online, page, sessionInvalid, supabase, toDate, typeFilter, workspaceId]);
+
+  useEffect(() => {
+    const refreshHistory = () => setHistoryRequestKey((key) => key + 1);
+    window.addEventListener("focus", refreshHistory);
+    window.addEventListener("online", refreshHistory);
+    return () => {
+      window.removeEventListener("focus", refreshHistory);
+      window.removeEventListener("online", refreshHistory);
+    };
+  }, []);
 
   const visibleRows = rows.filter((row) => {
     const item = itemById.get(row.itemId);
@@ -928,6 +960,11 @@ function MovementHistory({ data }: { data: InventoryData }) {
     if (toDate && new Date(row.createdAt) >= new Date(dateAfterEnd(toDate))) return false;
     return true;
   });
+  const showingStaleData = visibleRows.length > 0 && (data.refreshFailed || Boolean(historyError && !sessionInvalid));
+  const retryHistory = () => {
+    if (data.refreshFailed) void data.refreshOnline().catch(() => {});
+    if (historyError) setHistoryRequestKey((key) => key + 1);
+  };
 
   function toHistoryExportGroups(sourceRows: MovementRow[]): ExportGroup[] {
     const matching = sourceRows.filter((row) => {
@@ -1105,7 +1142,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
 
   return <>
     <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between"><div><p className="text-sm font-medium text-primary">Movement log</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">History</h1><p className="mt-1.5 text-sm text-muted">All movements, newest first. Corrections are added as new entries.</p></div><ExportButtons title="Movement history" subtitle={`Filtered movements${fromDate || toDate ? ` · ${fromDate || "earliest"} to ${toDate || "latest"}` : " · All dates"}`} filename={`history-${fromDate || "all"}-${toDate || "dates"}`} columns={historyExportColumns} groups={toHistoryExportGroups(visibleRows)} loadGroups={loadFilteredHistoryForExport} /></div>
-    {(data.error || historyError) && <div className="mt-5"><ActionFeedback kind="error" message={historyError || data.error} details={historyError ? historyErrorDetail || undefined : data.errorDetail || undefined} onDismiss={historyError ? () => { setHistoryError(""); setHistoryErrorDetail(""); } : data.dismissError} actionLabel={data.error || historyError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : historyError && data.online ? () => setPage((current) => current) : undefined} /></div>}
+    {showingStaleData ? <StaleDataNotice onRetry={retryHistory} /> : (data.error || historyError) && <div className="mt-5"><ActionFeedback kind="error" message={historyError || data.error} details={historyError ? historyErrorDetail || undefined : data.errorDetail || undefined} onDismiss={historyError ? () => { setHistoryError(""); setHistoryErrorDetail(""); } : data.dismissError} actionLabel="Try again" onAction={data.error ? () => void data.refreshOnline().catch(() => {}) : () => setHistoryRequestKey((key) => key + 1)} /></div>}
     {correctMessage && <div className="mt-5"><ActionFeedback kind={correctMessageKind} message={correctMessage} onDismiss={() => setCorrectMessage("")} /></div>}
     {correctError && !correcting && <div className="mt-5"><ActionFeedback kind="error" message={correctError} details={correctErrorDetail || undefined} onDismiss={() => { setCorrectError(""); setCorrectErrorDetail(""); }} /></div>}
     {queueCount > 0 && <p className="mt-4 flex items-center gap-2 text-xs text-muted"><LoaderCircle size={14} className="animate-spin" />{queueCount} saved movement{queueCount === 1 ? "" : "s"} waiting to upload</p>}
