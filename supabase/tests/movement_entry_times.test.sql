@@ -112,7 +112,37 @@ values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb8', '66666666-6666-4666-8666-6666666
 do $$
 declare
   balance numeric;
+  append_only_table text;
+  restricted_privilege text;
 begin
+  if not has_table_privilege('authenticated', 'public.movements', 'SELECT') then
+    raise exception 'Authenticated lost SELECT on public.movements';
+  end if;
+  if not has_table_privilege('authenticated', 'public.movement_entry_times', 'SELECT') then
+    raise exception 'Authenticated lost SELECT on public.movement_entry_times';
+  end if;
+  raise notice 'PASS: authenticated has SELECT on movements and movement_entry_times';
+
+  foreach append_only_table in array array[
+    'public.movements', 'public.dispatch_runs', 'public.dispatch_run_lines'
+  ] loop
+    if not has_table_privilege('authenticated', append_only_table, 'SELECT')
+       or not has_table_privilege('authenticated', append_only_table, 'INSERT') then
+      raise exception 'Authenticated must retain only the required SELECT and INSERT grants on %', append_only_table;
+    end if;
+    foreach restricted_privilege in array array['UPDATE', 'DELETE', 'TRUNCATE', 'TRIGGER', 'REFERENCES'] loop
+      if has_table_privilege('authenticated', append_only_table, restricted_privilege) then
+        raise exception 'Authenticated still has % on %', restricted_privilege, append_only_table;
+      end if;
+      if has_table_privilege('anon', append_only_table, restricted_privilege)
+         or has_table_privilege('anon', append_only_table, 'SELECT')
+         or has_table_privilege('anon', append_only_table, 'INSERT') then
+        raise exception 'Anon still has % on %', restricted_privilege, append_only_table;
+      end if;
+    end loop;
+  end loop;
+  raise notice 'PASS: authenticated has only SELECT/INSERT and anon has no access on all append-only tables';
+
   if has_table_privilege('authenticated', 'public.movements', 'UPDATE')
      or has_table_privilege('authenticated', 'public.dispatch_runs', 'UPDATE')
      or has_table_privilege('authenticated', 'public.dispatch_run_lines', 'UPDATE') then

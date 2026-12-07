@@ -21,6 +21,7 @@ import { ActionFeedback } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
 import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation";
 import { correctionMatchesSource, totalOutRiderBalance } from "@/lib/rider-balance";
+import { formatErrorDetails } from "@/lib/error-details";
 import { ExportButtons } from "@/components/export-buttons";
 import type { ExportColumn, ExportGroup, ExportRow } from "@/lib/export-types";
 
@@ -295,6 +296,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const [todayRows, setTodayRows] = useState<MovementRow[]>([]);
   const [recentRows, setRecentRows] = useState<MovementRow[]>([]);
   const [riderRows, setRiderRows] = useState<MovementRow[]>([]);
+  const [riderBalanceConfirmed, setRiderBalanceConfirmed] = useState(false);
   const [metricError, setMetricError] = useState("");
   const [metricErrorDetail, setMetricErrorDetail] = useState("");
   const today = new Date();
@@ -316,7 +318,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
     .sort(compareMovementEntryTime).slice(0, 5);
 
   useEffect(() => {
-    if (!data.workspaceId || !data.online) return;
+    if (!data.workspaceId || !data.online) { setRiderBalanceConfirmed(false); return; }
+    setRiderBalanceConfirmed(false);
     let alive = true;
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
@@ -371,10 +374,11 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           setTodayRows(dayRows.map((row) => toRow(row)));
           setRecentRows(recentResult.data.map((row) => toRow(row)));
           setRiderRows(riderRowsResult.map((row) => toRow(row)));
+          setRiderBalanceConfirmed(true);
           setMetricError("");
         }
       } catch (error) {
-        if (alive) { setMetricError("Couldn’t load today’s movements. Showing saved entries from this phone."); setMetricErrorDetail(error instanceof Error ? error.message : String(error)); }
+        if (alive) { setRiderBalanceConfirmed(false); setMetricError("Couldn’t load today’s movements. Showing saved entries from this phone."); setMetricErrorDetail(formatErrorDetails(error)); }
       }
     };
     void load();
@@ -385,7 +389,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
     <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
     <section className="mt-5"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800 sm:w-fit sm:px-8">Dispatch goods</Link></section>
     {(data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel={data.error || metricError ? "Try again" : undefined} onAction={data.error ? () => void data.refreshOnline() : () => window.dispatchEvent(new Event("sj-inventory-updated"))} /></div>}
-    <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Still with riders</p><p>{formatQuantity(stillWithRiders)}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients · {homeClientCount} {homeClientCount === 1 ? "client" : "clients"}</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
+    <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Still with riders</p><p>{riderBalanceConfirmed ? formatQuantity(stillWithRiders) : "Can’t confirm what is still out"}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients · {homeClientCount} {homeClientCount === 1 ? "client" : "clients"}</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
 
     <div className="mt-7 grid gap-5 xl:grid-cols-[minmax(0,1.25fr)_minmax(320px,0.9fr)]">
       <section className="overflow-hidden rounded-2xl border border-border bg-white shadow-[0_2px_10px_rgba(30,64,175,0.04)]">
@@ -828,7 +832,7 @@ function MovementHistory({ data }: { data: InventoryData }) {
       } catch (error) {
         if (active) {
           setHistoryError("Couldn’t load the latest history. Showing saved entries from this phone.");
-          setHistoryErrorDetail(error instanceof Error ? error.message : String(error));
+          setHistoryErrorDetail(formatErrorDetails(error));
           setRows([...data.movements].sort(compareMovementEntryTime));
           setHasMore(false);
         }
