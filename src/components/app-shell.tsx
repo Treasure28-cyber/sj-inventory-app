@@ -49,7 +49,7 @@ export function AppShell({ section = "Home" }: { section?: string }) {
       </main>
     </div>
     <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-white px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1 lg:hidden">
-      <div className="relative grid h-[68px] grid-cols-5 items-end">
+      <div className="relative grid h-[68px] grid-cols-5 items-end before:absolute before:left-1/2 before:top-[-20px] before:z-0 before:h-8 before:w-24 before:-translate-x-1/2 before:rounded-t-full before:border-x before:border-t before:border-border before:bg-white before:content-['']">
         <NavLinks section={section} mobile labels={["Home", "Stock"]} />
         <Link href="/record" aria-label="Open Dispatch" aria-current={section === "Dispatch" ? "page" : undefined} className="relative z-10 -translate-y-2 flex flex-col items-center gap-1 text-[11px] font-semibold text-primary">
           <span className="flex size-14 items-center justify-center rounded-full bg-primary text-white shadow-[0_5px_14px_rgba(37,99,235,0.35)]"><Plus size={26} strokeWidth={2.5} /></span>

@@ -9,6 +9,8 @@ describe("formatErrorDetails", () => {
 
   it("formats normal errors and primitive values", () => {
     expect(formatErrorDetails(new Error("failed"))).toBe("failed");
+    expect(formatErrorDetails(Object.assign(new Error("denied"), { code: "42501", details: "policy" })))
+      .toBe("message: denied\ncode: 42501\ndetails: policy");
     expect(formatErrorDetails("offline")).toBe("offline");
   });
 });

@@ -10,6 +10,8 @@ import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation"
 import { SAVE_COPY, validateFirstProduct } from "@/lib/action-feedback-logic";
 import { ActionFeedback, type FeedbackKind } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
+import { formatErrorDetails } from "@/lib/error-details";
+import { InvalidSessionError, redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 
 function formatQty(value: number) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: Number.isInteger(value) ? 0 : 3 }).format(value);
@@ -71,6 +73,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
 
   const refreshCatalog = useCallback(async (user: User) => {
     if (!navigator.onLine) return null;
+    const activeSession = await requireActiveSession(supabase);
+    if (activeSession.user.id !== user.id) throw new InvalidSessionError();
     const { data: member, error: memberError } = await supabase
       .from("members")
       .select("workspace_id")
@@ -137,6 +141,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     if (!navigator.onLine || syncingRef.current) return;
     syncingRef.current = true;
     try {
+      const activeSession = await requireActiveSession(supabase);
+      if (activeSession.user.id !== context.userId) throw new InvalidSessionError();
       const result = await syncPendingMovements(supabase, context, (message) => setSyncFailed(Boolean(message)));
       setSyncErrorDetail(result.errors[0] ?? "");
       if (result.failed) {
@@ -160,6 +166,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     const hydrate = async () => {
       try {
         setOnline(navigator.onLine);
+        const activeSession = navigator.onLine ? await requireActiveSession(supabase) : null;
         const interrupted = await inventoryDb.movements.where("syncStatus").equals("syncing").toArray();
         for (const movement of interrupted) {
           await inventoryDb.movements.update(movement.id, { syncStatus: "pending" });
@@ -178,27 +185,29 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
             await refreshQueue(cachedIdentity.workspaceId);
           }
         }
-        const { data: { session } } = await supabase.auth.getSession();
-        if (session?.user && navigator.onLine) {
-          const context = await refreshCatalog(session.user);
+        if (activeSession?.user && navigator.onLine) {
+          const context = await refreshCatalog(activeSession.user);
           if (context) await syncQueue(context);
         } else if (!storedWorkspace) {
           setCatalogError("Connect once to load your client and product list for offline use.");
         }
-      } catch {
-        if (active) setCatalogError(navigator.onLine ? "Couldn't load the latest data. Try refreshing." : "No saved inventory on this phone yet.");
+      } catch (error) {
+        if (active && redirectToSignIn(error)) {
+          setClients([]); setItems([]); setIdentity(null); identityRef.current = null; setCatalogError("Please sign in again.");
+        } else if (active) setCatalogError(navigator.onLine ? "Couldn't load the latest data. Try refreshing." : "No saved inventory on this phone yet.");
       }
     };
 
     const handleOnline = async () => {
       setOnline(true);
       try {
-        const { data: { session } } = await supabase.auth.getSession();
-        if (!session?.user) return;
+        const session = await requireActiveSession(supabase);
         const context = await refreshCatalog(session.user);
         if (context) await syncQueue(context);
-      } catch {
-        setCatalogError("Couldn't refresh the latest data. Your saved entry is still on this phone.");
+      } catch (error) {
+        if (redirectToSignIn(error)) {
+          setClients([]); setItems([]); setIdentity(null); identityRef.current = null; setCatalogError("Please sign in again.");
+        } else setCatalogError("Couldn't refresh the latest data. Your saved entry is still on this phone.");
       }
     };
     const handleOffline = () => setOnline(false);
@@ -285,6 +294,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     setClientActionError("");
     setSaveError("");
     try {
+      const activeSession = await requireActiveSession(supabase);
+      if (activeSession.user.id !== identity.userId) throw new InvalidSessionError();
       const firstProductName = newItemName.trim();
       const firstProductUnit = newItemUnit.trim();
       const firstProductReorderLevel = Number(newItemReorderLevel);
@@ -325,9 +336,14 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       setCatalogMessage(`${newClient.name} saved with ${firstProduct.name}.`);
       playActionFeedback();
     } catch (error) {
-      setClientActionError("Couldn't save this client. Check the name and try again.");
-      setClientActionDetail(error instanceof Error ? error.message : String(error));
-      setClientActionFieldId("new-client-name");
+      if (redirectToSignIn(error)) {
+        setClients([]); setItems([]); setIdentity(null); identityRef.current = null;
+        setClientActionError("Please sign in again."); setClientActionDetail(formatErrorDetails(error));
+      } else {
+        setClientActionError("Couldn't save this client. Check the name and try again.");
+        setClientActionDetail(formatErrorDetails(error));
+        setClientActionFieldId("new-client-name");
+      }
     } finally {
       setAddingClient(false);
     }
@@ -386,8 +402,13 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
         playActionFeedback();
       }
     } catch (error) {
-      setSaveError("Could not save on this device. Check available storage and try again.");
-      setSaveErrorDetail(error instanceof Error ? error.message : String(error));
+      if (redirectToSignIn(error)) {
+        setClients([]); setItems([]); setIdentity(null); identityRef.current = null;
+        setSaveError("Please sign in again."); setSaveErrorDetail(formatErrorDetails(error));
+      } else {
+        setSaveError("Could not save on this device. Check available storage and try again.");
+        setSaveErrorDetail(formatErrorDetails(error));
+      }
     } finally {
       setSaving(false);
     }
@@ -424,6 +445,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     setItemActionError("");
     setSaveError("");
     try {
+      const activeSession = await requireActiveSession(supabase);
+      if (activeSession.user.id !== identity.userId) throw new InvalidSessionError();
       const { data, error } = await supabase.from("items").insert({
         workspace_id: identity.workspaceId,
         client_id: selectedClient.id,
@@ -457,8 +480,13 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       setCatalogMessage(`${newItem.name.trim()} saved for ${selectedClient.name}.`);
       playActionFeedback();
     } catch (error) {
-      setItemActionError("Couldn't save this product. Check the details and try again.");
-      setItemActionDetail(error instanceof Error ? error.message : String(error));
+      if (redirectToSignIn(error)) {
+        setClients([]); setItems([]); setIdentity(null); identityRef.current = null;
+        setItemActionError("Please sign in again."); setItemActionDetail(formatErrorDetails(error));
+      } else {
+        setItemActionError("Couldn't save this product. Check the details and try again.");
+        setItemActionDetail(formatErrorDetails(error));
+      }
     } finally {
       setAddingItem(false);
     }

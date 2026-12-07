@@ -6,6 +6,8 @@ import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedRider } from "@/lib/inventory-db";
 import { ActionFeedback } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
+import { formatErrorDetails } from "@/lib/error-details";
+import { redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 
 export function RiderManagement() {
   const supabase = useMemo(() => createClient(), []);
@@ -22,8 +24,7 @@ export function RiderManagement() {
   const [message, setMessage] = useState("");
 
   const refresh = useCallback(async () => {
-    const { data: { session } } = await supabase.auth.getSession();
-    if (!session?.user) throw new Error("Sign in again to manage riders.");
+    const session = await requireActiveSession(supabase);
     const { data: member, error: memberError } = await supabase.from("members").select("workspace_id").eq("user_id", session.user.id).limit(1).maybeSingle();
     if (memberError) throw memberError;
     if (!member) throw new Error("Your account is not linked to a business.");
@@ -36,7 +37,7 @@ export function RiderManagement() {
     await inventoryDb.riders.bulkPut(values);
   }, [supabase]);
 
-  useEffect(() => { void refresh().catch((e) => { setError("Couldn't load the rider list. Refresh and try again."); setErrorDetail(e instanceof Error ? e.message : String(e)); }).finally(() => setLoading(false)); }, [refresh]);
+  useEffect(() => { void refresh().catch((e) => { if (!redirectToSignIn(e)) { setError("Couldn't load the rider list. Refresh and try again."); setErrorDetail(formatErrorDetails(e)); } }).finally(() => setLoading(false)); }, [refresh]);
 
   async function addRider(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -50,7 +51,7 @@ export function RiderManagement() {
       setRiders((current) => [...current, rider].sort((a, b) => a.name.localeCompare(b.name)));
       await inventoryDb.riders.put(rider);
       setName(""); setMessage(`${rider.name} added.`); playActionFeedback();
-    } catch (e) { setError("Couldn't add this rider. Check the name and try again."); setErrorDetail(e instanceof Error ? e.message : String(e)); }
+    } catch (e) { if (!redirectToSignIn(e)) { setError("Couldn't add this rider. Check the name and try again."); setErrorDetail(formatErrorDetails(e)); } }
     finally { setBusy(false); }
   }
 
@@ -64,7 +65,7 @@ export function RiderManagement() {
       const updated = { ...rider, name: editName.trim() };
       setRiders((current) => current.map((r) => r.id === rider.id ? updated : r).sort((a, b) => a.name.localeCompare(b.name)));
       await inventoryDb.riders.put(updated); setEditingId(""); setMessage(`${updated.name} renamed.`); playActionFeedback();
-    } catch (e) { setError("Couldn't rename this rider. Check the name and try again."); setErrorDetail(e instanceof Error ? e.message : String(e)); }
+    } catch (e) { if (!redirectToSignIn(e)) { setError("Couldn't rename this rider. Check the name and try again."); setErrorDetail(formatErrorDetails(e)); } }
     finally { setBusy(false); }
   }
 
@@ -90,7 +91,7 @@ export function RiderManagement() {
         setRiders((current) => current.filter((r) => r.id !== rider.id));
         await inventoryDb.riders.delete(rider.id); setMessage(`${rider.name} removed.`); playActionFeedback();
       }
-    } catch (e) { setError("Couldn't remove this rider. Try again."); setErrorDetail(e instanceof Error ? e.message : String(e)); }
+    } catch (e) { if (!redirectToSignIn(e)) { setError("Couldn't remove this rider. Try again."); setErrorDetail(formatErrorDetails(e)); } }
     finally { setBusy(false); }
   }
 
@@ -106,7 +107,7 @@ export function RiderManagement() {
       {addDisabledReason && <p className="mt-2 text-xs text-muted">{addDisabledReason}</p>}
       <p className="mt-2 text-xs text-muted">Adding, renaming, and removing riders requires an internet connection.</p>
       {loading ? <p className="mt-5 text-sm text-muted">Loading riders…</p> : <div className="mt-5 divide-y divide-border">{active.map((rider) => <div key={rider.id} className="flex flex-col gap-3 py-3 sm:flex-row sm:items-center"><UserRound size={18} className="hidden text-muted sm:block" />{editingId === rider.id ? <><input id={`edit-rider-name-${rider.id}`} autoFocus autoComplete="off" value={editName} onChange={(e) => setEditName(e.target.value)} aria-label={`New name for ${rider.name}`} className="h-11 min-w-0 flex-1 rounded-lg border border-border px-3 text-base" /><button type="button" disabled={busy} onClick={() => void renameRider(rider)} className="min-h-11 rounded-lg bg-primary px-4 text-sm font-semibold text-white">Save name</button><button type="button" onClick={() => setEditingId("")} className="min-h-11 rounded-lg px-3 text-sm text-muted">Cancel</button></> : <><span className="flex-1 text-sm font-medium text-foreground">{rider.name}</span><button type="button" disabled={busy} onClick={() => { setEditingId(rider.id); setEditName(rider.name); setError(""); }} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-border px-3 text-sm font-medium text-primary"><Pencil size={15} />Rename</button><button type="button" disabled={busy} onClick={() => void removeRider(rider)} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg px-3 text-sm font-medium text-error hover:bg-red-50"><UserRoundX size={16} />Remove</button></>}</div>)}{!active.length && <p className="py-4 text-sm text-muted">No active riders yet.</p>}</div>}
-      {inactive.length > 0 && <div className="mt-5 rounded-xl border border-border bg-slate-50 p-4"><h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Deactivated riders</h3><ul className="mt-2 space-y-2">{inactive.map((r) => <li key={r.id} className="flex items-center justify-between gap-3 text-sm"><span>{r.name}</span><button type="button" disabled={busy || !navigator.onLine} onClick={async () => { setBusy(true); setError(""); try { const { error: e } = await supabase.from("riders").update({ active: true }).eq("workspace_id", workspaceId).eq("id", r.id); if (e) throw e; const next = { ...r, active: true }; setRiders((current) => current.map((x) => x.id === r.id ? next : x)); await inventoryDb.riders.put(next); setMessage(`${r.name} reactivated.`); playActionFeedback(); } catch (e) { setError("Couldn't reactivate this rider. Try again."); setErrorDetail(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); } }} className="min-h-10 rounded-lg border border-border px-3 text-xs font-semibold text-primary">Reactivate</button></li>)}</ul></div>}
+      {inactive.length > 0 && <div className="mt-5 rounded-xl border border-border bg-slate-50 p-4"><h3 className="text-xs font-semibold uppercase tracking-wide text-muted">Deactivated riders</h3><ul className="mt-2 space-y-2">{inactive.map((r) => <li key={r.id} className="flex items-center justify-between gap-3 text-sm"><span>{r.name}</span><button type="button" disabled={busy || !navigator.onLine} onClick={async () => { setBusy(true); setError(""); try { const { error: e } = await supabase.from("riders").update({ active: true }).eq("workspace_id", workspaceId).eq("id", r.id); if (e) throw e; const next = { ...r, active: true }; setRiders((current) => current.map((x) => x.id === r.id ? next : x)); await inventoryDb.riders.put(next); setMessage(`${r.name} reactivated.`); playActionFeedback(); } catch (e) { setError("Couldn't reactivate this rider. Try again."); setErrorDetail(formatErrorDetails(e)); } finally { setBusy(false); } }} className="min-h-10 rounded-lg border border-border px-3 text-xs font-semibold text-primary">Reactivate</button></li>)}</ul></div>}
     </div>
   </section>;
 }

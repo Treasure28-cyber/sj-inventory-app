@@ -1,6 +1,11 @@
 import { defineConfig } from "@playwright/test";
+import { existsSync } from "node:fs";
+
+const chromiumExecutable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+  ?? ["C:/Program Files/Google/Chrome/Application/chrome.exe", "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe"].find(existsSync);
 
 export default defineConfig({
+  globalSetup: "./e2e/global-setup.ts",
   testDir: "./e2e",
   testMatch: "**/*.e2e.ts",
   fullyParallel: false,
@@ -11,25 +16,6 @@ export default defineConfig({
     baseURL: "http://127.0.0.1:3100",
     browserName: "chromium",
     headless: true,
+    ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}),
   },
-  webServer: [
-    {
-      command: "node tests/mock-supabase.mjs",
-      url: "http://127.0.0.1:54321/health",
-      reuseExistingServer: false,
-      timeout: 30_000,
-    },
-    {
-      command: "npm run start -- --hostname 127.0.0.1 --port 3100",
-      url: "http://127.0.0.1:3100/login",
-      reuseExistingServer: false,
-      timeout: 30_000,
-      env: {
-        NEXT_PUBLIC_SUPABASE_URL: "http://127.0.0.1:54321",
-        NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: "e2e-anon-key",
-        SUPABASE_SECRET_KEY: "e2e-service-key",
-        CRON_SECRET: "e2e-cron-secret",
-      },
-    },
-  ],
 });

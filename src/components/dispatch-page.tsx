@@ -9,6 +9,8 @@ import { syncPendingMovements } from "@/lib/movement-sync";
 import { ActionFeedback, type FeedbackKind } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
 import { returnMatchesSourceRider } from "@/lib/dispatch-validation";
+import { formatErrorDetails } from "@/lib/error-details";
+import { redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 
 type DispatchLine = { id: string; clientId: string; itemId: string; qty: string; amount: string; destination: string; reference: string };
 
@@ -58,6 +60,7 @@ export function DispatchPage() {
   }
 
   const refresh = useCallback(async () => {
+    const activeSession = navigator.onLine ? await requireActiveSession(supabase) : null;
     const storedWorkspace = await inventoryDb.settings.get("workspaceId");
     const storedUser = await inventoryDb.settings.get("userId");
     if (storedWorkspace && storedUser) {
@@ -67,9 +70,9 @@ export function DispatchPage() {
       setRiders((await inventoryDb.riders.where("workspaceId").equals(storedWorkspace.value).toArray()).filter((r) => r.active));
       setMovements(await inventoryDb.movements.where("workspaceId").equals(storedWorkspace.value).toArray());
     }
-    if (navigator.onLine) {
-      const { data: { session } } = await supabase.auth.getSession();
-      if (session?.user) {
+    if (navigator.onLine && activeSession) {
+      const session = activeSession;
+      if (session.user) {
         const member = await supabase.from("members").select("workspace_id").eq("user_id", session.user.id).limit(1).maybeSingle();
         if (member.error) throw member.error;
         if (member.data) {
@@ -107,7 +110,7 @@ export function DispatchPage() {
     setLoading(false);
   }, [supabase]);
 
-  useEffect(() => { void refresh().catch(() => { showError("Couldn't load your latest data. Saved data on this phone is still available."); setLoading(false); }); const onOnline = () => void refresh(); window.addEventListener("online", onOnline); return () => { window.removeEventListener("online", onOnline); }; }, [refresh]);
+  useEffect(() => { void refresh().catch((error) => { if (redirectToSignIn(error)) { setClients([]); setItems([]); setRiders([]); setMovements([]); setWorkspaceId(""); showError("Please sign in again.", { details: formatErrorDetails(error) }); } else showError("Couldn't load your latest data. Saved data on this phone is still available.", { details: formatErrorDetails(error) }); setLoading(false); }); const onOnline = () => void refresh().catch((error) => { if (redirectToSignIn(error)) { setClients([]); setItems([]); setRiders([]); setMovements([]); setWorkspaceId(""); showError("Please sign in again.", { details: formatErrorDetails(error) }); } }); window.addEventListener("online", onOnline); return () => { window.removeEventListener("online", onOnline); }; }, [refresh]);
   useEffect(() => { if (riders.length === 1) setRiderId(riders[0].id); }, [riders]);
 
   const balanceFor = (movement: LocalMovement) => movement.qty - movements
@@ -189,7 +192,8 @@ export function DispatchPage() {
         window.dispatchEvent(new Event("sj-inventory-updated"));
       }
     } catch (syncError) {
-      showError("Couldn't upload, tap to try again.", { details: syncError instanceof Error ? syncError.message : String(syncError) });
+      if (redirectToSignIn(syncError)) { setClients([]); setItems([]); setRiders([]); setMovements([]); setWorkspaceId(""); showError("Please sign in again.", { details: formatErrorDetails(syncError) }); }
+      else showError("Couldn't upload, tap to try again.", { details: formatErrorDetails(syncError) });
     } finally { setSaving(false); }
   }
   function validateOut(): { message: string; fieldId: string } | null {
@@ -250,8 +254,9 @@ export function DispatchPage() {
       }
       window.dispatchEvent(new Event("sj-inventory-updated"));
     } catch (saveError) {
-      const detail = saveError instanceof Error ? saveError.message : String(saveError);
-      showError(savedLocally ? "Saved on this phone. Couldn't upload, tap to try again." : "Couldn't save this dispatch. Check the highlighted fields and try again.", { details: detail });
+      const detail = formatErrorDetails(saveError);
+      if (redirectToSignIn(saveError)) { setClients([]); setItems([]); setRiders([]); setMovements([]); setWorkspaceId(""); showError("Please sign in again.", { details: detail }); }
+      else showError(savedLocally ? "Saved on this phone. Couldn't upload, tap to try again." : "Couldn't save this dispatch. Check the highlighted fields and try again.", { details: detail });
     }
     finally { setSaving(false); }
   }
@@ -302,8 +307,9 @@ export function DispatchPage() {
       setReturnQty(""); setReturnMovementId("");
       window.dispatchEvent(new Event("sj-inventory-updated"));
     } catch (saveError) {
-      const detail = saveError instanceof Error ? saveError.message : String(saveError);
-      showError(savedLocally ? "Saved on this phone. Couldn't upload, tap to try again." : "Couldn't save this return. Check the selected dispatch and try again.", { details: detail, fieldId: savedLocally ? undefined : "outstanding-item" });
+      const detail = formatErrorDetails(saveError);
+      if (redirectToSignIn(saveError)) { setClients([]); setItems([]); setRiders([]); setMovements([]); setWorkspaceId(""); showError("Please sign in again.", { details: detail }); }
+      else showError(savedLocally ? "Saved on this phone. Couldn't upload, tap to try again." : "Couldn't save this return. Check the selected dispatch and try again.", { details: detail, fieldId: savedLocally ? undefined : "outstanding-item" });
     }
     finally { setSaving(false); }
   }

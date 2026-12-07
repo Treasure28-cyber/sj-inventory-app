@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Boxes, Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 
@@ -10,6 +10,21 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState("");
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    let notice = "";
+    try {
+      if (params.get("reason") === "session" || window.sessionStorage.getItem("sj-session-expired") === "1") {
+        notice = "Please sign in again.";
+        window.sessionStorage.removeItem("sj-session-expired");
+      }
+    } catch {
+      if (params.get("reason") === "session") notice = "Please sign in again.";
+    }
+    setSessionNotice(notice);
+  }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -43,6 +58,7 @@ export default function LoginPage() {
         </div>
 
         <form onSubmit={handleSubmit} className="mt-8 space-y-5">
+          {sessionNotice && <p role="status" className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm font-medium text-blue-900">{sessionNotice}</p>}
           <div>
             <label htmlFor="email" className="mb-2 block text-sm font-medium text-foreground">Email address</label>
             <input id="email" name="email" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} className="h-12 w-full rounded-xl border border-border px-4 text-sm outline-none transition focus:border-primary focus:ring-4 focus:ring-blue-100" placeholder="you@company.com" />

@@ -69,8 +69,8 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
-[aria-invalid="true"]:focus-visible {
-  outline-color: #dc2626;
+:where(input, select, textarea, button, a):focus-visible {
+  outline-color: #2563eb !important;
 }
 
 body {
@@ -171,7 +171,7 @@ button.text-primary:not(.bg-primary):focus-visible {
 }
 
 .ui-button-danger:focus-visible {
-  outline: 3px solid rgb(252 165 165 / 70%);
+  outline: 3px solid #2563eb;
   outline-offset: 2px;
 }
 

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { inventoryDb, type LocalMovement } from "./inventory-db";
+import { formatErrorDetails } from "./error-details";
 
 export interface SyncIdentity {
   workspaceId: string;
@@ -26,13 +27,7 @@ function matchesPayload(row: unknown, payload: Record<string, unknown>) {
 }
 
 function describeSyncError(error: unknown): string {
-  if (error && typeof error === "object") {
-    const value = error as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown };
-    return [value.code, value.message, value.details, value.hint]
-      .filter((part): part is string => typeof part === "string" && part.length > 0)
-      .join(" — ") || "Unknown database error";
-  }
-  return error instanceof Error ? error.message : String(error);
+  return formatErrorDetails(error);
 }
 
 function signedQty(movement: LocalMovement) {

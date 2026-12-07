@@ -5,6 +5,8 @@ import { CheckCircle2, Clock3, RefreshCw, WifiOff } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements } from "@/lib/movement-sync";
+import { formatErrorDetails } from "@/lib/error-details";
+import { redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 
 type QueueState = { count: number; failed: boolean; detail: string };
 
@@ -28,16 +30,17 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
     if (!navigator.onLine || busy) return;
     setBusy(true);
     try {
-      const [{ data: { session } }, storedWorkspace] = await Promise.all([
-        supabase.auth.getSession(), inventoryDb.settings.get("workspaceId"),
+      const [session, storedWorkspace] = await Promise.all([
+        requireActiveSession(supabase), inventoryDb.settings.get("workspaceId"),
       ]);
-      if (!session?.user || !storedWorkspace?.value) throw new Error("Sign in and open your business before uploading saved entries.");
+      if (!storedWorkspace?.value) throw new Error("Sign in and open your business before uploading saved entries.");
       const result = await syncPendingMovements(supabase, { workspaceId: storedWorkspace.value, userId: session.user.id }, () => {});
       await refresh();
       window.dispatchEvent(new Event("sj-inventory-updated"));
       if (result.failed) setQueue({ count: result.failed, failed: true, detail: result.errors[0] ?? "" });
     } catch (error) {
-      setQueue((current) => ({ ...current, failed: true, detail: error instanceof Error ? error.message : String(error) }));
+      if (redirectToSignIn(error)) return;
+      setQueue((current) => ({ ...current, failed: true, detail: formatErrorDetails(error) }));
     } finally { setBusy(false); }
   }, [busy, refresh, supabase]);
 
