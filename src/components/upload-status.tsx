@@ -5,6 +5,7 @@ import { CheckCircle2, Clock3, RefreshCw, WifiOff } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements } from "@/lib/movement-sync";
+import { syncPendingSettlements } from "@/lib/settlement-sync";
 import { formatErrorDetails } from "@/lib/error-details";
 import { redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 
@@ -23,7 +24,12 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
       : [];
     const waiting = rows.filter((row) => row.syncStatus !== "synced");
     const failed = waiting.filter((row) => row.syncStatus === "failed");
-    setQueue({ count: waiting.length, failed: failed.length > 0, detail: failed[0]?.syncError ?? "" });
+    const settlements = storedWorkspace
+      ? await inventoryDb.settlements.where("workspaceId").equals(storedWorkspace.value).toArray()
+      : [];
+    const waitingSettlements = settlements.filter((row) => row.syncStatus !== "synced");
+    const failedSettlement = waitingSettlements.find((row) => row.syncStatus === "failed");
+    setQueue({ count: waiting.length + waitingSettlements.length, failed: failed.length > 0 || Boolean(failedSettlement), detail: failed[0]?.syncError ?? failedSettlement?.syncError ?? "" });
   }, []);
 
   const retry = useCallback(async () => {
@@ -35,9 +41,10 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
       ]);
       if (!storedWorkspace?.value) throw new Error("Sign in and open your business before uploading saved entries.");
       const result = await syncPendingMovements(supabase, { workspaceId: storedWorkspace.value, userId: session.user.id }, () => {});
+      const settlementResult = await syncPendingSettlements(supabase, storedWorkspace.value);
       await refresh();
       window.dispatchEvent(new Event("sj-inventory-updated"));
-      if (result.failed) setQueue({ count: result.failed, failed: true, detail: result.errors[0] ?? "" });
+      if (result.failed || settlementResult.failed) setQueue((current) => ({ ...current, failed: true, detail: result.errors[0] ?? settlementResult.errors[0] ?? current.detail }));
     } catch (error) {
       if (redirectToSignIn(error)) return;
       setQueue((current) => ({ ...current, failed: true, detail: formatErrorDetails(error) }));
@@ -45,7 +52,7 @@ export function UploadStatus({ settings = false }: { settings?: boolean }) {
   }, [busy, refresh, supabase]);
 
   useEffect(() => {
-    const updateOnline = () => setOnline(navigator.onLine);
+    const updateOnline = () => { setOnline(navigator.onLine); if (navigator.onLine) void retry(); };
     const requestUpload = () => void retry();
     updateOnline();
     void refresh();

@@ -3,6 +3,7 @@ import { DispatchPage } from "@/components/dispatch-page";
 import { ReceivePage } from "@/components/receive-page";
 import { WorkspacePage } from "@/components/workspace-page";
 import { UploadStatus } from "@/components/upload-status";
+import { CloseDayPage } from "@/components/close-day-page";
 import { ArrowLeftRight, Boxes, ClipboardList, LayoutDashboard, Package, Plus, Settings, Truck } from "lucide-react";
 
 const navigation = [
@@ -45,7 +46,7 @@ export function AppShell({ section = "Home" }: { section?: string }) {
         <div className="ml-auto flex items-center gap-3"><UploadStatus /><Link href="/settings" aria-label="Account settings" className="flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">SJ</Link></div>
       </header>
       <main className="mx-auto w-full max-w-[1440px] px-4 pb-28 pt-7 sm:px-7 sm:pt-9 lg:px-10 lg:pb-12">
-        {section === "Home" ? <WorkspacePage section="Home" /> : section === "Dispatch" ? <DispatchPage /> : section === "Receive" ? <ReceivePage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}
+        {section === "Close day" ? <CloseDayPage /> : section === "Home" ? <WorkspacePage section="Home" /> : section === "Dispatch" ? <DispatchPage /> : section === "Receive" ? <ReceivePage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}
       </main>
     </div>
     <nav aria-label="Mobile navigation" className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-white px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1 lg:hidden">

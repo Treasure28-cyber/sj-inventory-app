@@ -93,12 +93,15 @@ Home is the daily overview. Its **Today** row shows four separate quantities:
 - **Received today**: goods received today.
 - **Went out today**: goods dispatched today.
 - **Came back today**: goods returned by riders today.
-- **Still with riders**: total dispatched quantity minus total returned quantity.
+- **Delivered today**: quantity confirmed delivered today; it does not affect stock.
+- **Still with riders**: dispatched quantity minus returned, delivered, and cancelled quantities. Settled lines are excluded.
 - **On hand**: totals grouped by unit, across all clients. Quantities with different units are not added together.
 - **Low stock**: products whose on-hand quantity is at or below their low-stock alert.
 - **Recent movements**: the five newest entries, with the movement, quantity, rider when applicable, and entry time. Select **View history** for the full log.
 
 Select **View stock** to investigate a low-stock item or **View history** to review more activity. If there are no products, choose **Set up inventory** to go to Record.
+
+Select **Close day** to settle dispatch lines by rider. Each rider is marked **Open** while any line remains unsettled and **Settled** when all lines are fully returned, delivered, or cancelled. Open a rider to review the product, quantity sent out, destination, and dispatch time. Enter only the returned quantity; delivered is calculated as the remaining quantity. **Mark all delivered** sets every open line's returned quantity to zero. A settlement records returns as ordinary Return movements and delivery as an append-only confirmation that does not change stock. Use **Correct settlement** to add a reasoned correction record. Later dispatches entered for that rider on the same day after a close are allowed and marked **Added after close**.
 
 Use the Stock page to see each product and client separately.
 
@@ -165,9 +168,10 @@ Reports provides a daily closing summary. Choose a date and, if useful, a client
 - **In**: quantity received during that date.
 - **Out**: quantity sent out during that date.
 - **Returned**: quantity returned from riders during that date.
+- **Delivered**: quantity confirmed delivered during that date. This is shown for information and does not change the stock calculation.
 - **Closing**: stock remaining at the end of the date.
 
-In simple cases, closing is opening plus received minus sent out. Adjustments are also included in the calculated closing quantity; open History to see the adjustment entry and its reason.
+Closing remains Opening + In - Out + Returned + Adjusted. Delivered does not change stock. Adjustments are included in the calculated closing quantity; open History to see an adjustment entry and its reason.
 
 Each client section includes totals. The report can be exported as **CSV**, **Excel**, or **PDF**. Reports are useful for reviewing a selected day; use Stock when you need the current on-hand quantity.
 

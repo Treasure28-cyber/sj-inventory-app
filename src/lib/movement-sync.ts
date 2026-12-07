@@ -26,6 +26,23 @@ function matchesPayload(row: unknown, payload: Record<string, unknown>) {
   });
 }
 
+const BUSINESS_FIELDS = [
+  "type", "item_id", "qty", "rider_id", "run_id", "source_movement_id", "destination", "amount_naira",
+] as const;
+
+function differingBusinessFields(row: unknown, payload: Record<string, unknown>) {
+  if (!row || typeof row !== "object") return BUSINESS_FIELDS.map((field) => `${field}: missing server record`);
+  const record = row as Record<string, unknown>;
+  return BUSINESS_FIELDS.flatMap((field) => {
+    const expected = payload[field];
+    const actual = record[field];
+    const equal = field === "qty" || field === "amount_naira"
+      ? (actual === null || actual === undefined ? actual : Number(actual)) === (expected === null || expected === undefined ? expected : Number(expected))
+      : actual === expected;
+    return equal ? [] : [`${field}: server ${JSON.stringify(actual)}, phone ${JSON.stringify(expected)}`];
+  });
+}
+
 function describeSyncError(error: unknown): string {
   return formatErrorDetails(error);
 }
@@ -52,12 +69,19 @@ async function insertOrConfirmDuplicate(
   return true;
 }
 
+export function confirmMovementBusinessFields(row: unknown, payload: Record<string, unknown>) {
+  const differences = differingBusinessFields(row, payload);
+  if (differences.length) throw new Error(`Movement already exists with different data. Differing fields: ${differences.join("; ")}`);
+  return true;
+}
+
 export async function syncPendingMovements(
   supabase: SupabaseClient,
   identity: SyncIdentity,
   onFailure: (message: string | null) => void,
+  db = inventoryDb,
 ): Promise<MovementSyncResult> {
-  const queued = await inventoryDb.movements
+  const queued = await db.movements
     .where("workspaceId")
     .equals(identity.workspaceId)
     .filter((movement) => movement.syncStatus === "pending" || movement.syncStatus === "failed")
@@ -66,15 +90,20 @@ export async function syncPendingMovements(
   let synced = 0;
   const errors: string[] = [];
   for (const movement of queued) {
-    await inventoryDb.movements.update(movement.id, { syncStatus: "syncing", syncError: undefined });
+    let durableMovement = movement;
+    if (movement.type === "out" && movement.runId && !movement.runLineId) {
+      durableMovement = { ...movement, runLineId: crypto.randomUUID() };
+      await db.movements.update(movement.id, { runLineId: durableMovement.runLineId });
+    }
+    await db.movements.update(movement.id, { syncStatus: "syncing", syncError: undefined });
     try {
-      if (movement.runId && movement.type === "out") {
+      if (durableMovement.runId && durableMovement.type === "out") {
         const run = {
-          id: movement.runId,
-          workspace_id: movement.workspaceId,
-          rider_id: movement.riderId,
-          reference: movement.reference,
-          created_at: movement.createdAt,
+          id: durableMovement.runId,
+          workspace_id: durableMovement.workspaceId,
+          rider_id: durableMovement.riderId,
+          reference: null,
+          created_at: durableMovement.createdAt,
         };
         await insertOrConfirmDuplicate(
           supabase.from("dispatch_runs").insert(run),
@@ -86,52 +115,55 @@ export async function syncPendingMovements(
         );
       }
       const payload = {
-          id: movement.id,
-          workspace_id: movement.workspaceId,
-          item_id: movement.itemId,
-          user_id: movement.userId,
-          type: movement.type,
-          qty: movement.qty,
-          rider_id: movement.riderId ?? null,
-          run_id: movement.runId ?? null,
-          amount_naira: movement.amountNaira ?? null,
-          source_movement_id: movement.sourceMovementId ?? null,
-          corrects_movement_id: movement.correctsMovementId ?? null,
-          cancels_dispatch: movement.cancelsDispatch ?? false,
-          reference: movement.reference,
-          destination: movement.destination,
-          note: movement.note,
-          created_at: movement.createdAt,
-          device_time: movement.deviceTime,
+          id: durableMovement.id,
+          workspace_id: durableMovement.workspaceId,
+          item_id: durableMovement.itemId,
+          user_id: durableMovement.userId,
+          type: durableMovement.type,
+          qty: durableMovement.qty,
+          rider_id: durableMovement.riderId ?? null,
+          run_id: durableMovement.runId ?? null,
+          amount_naira: durableMovement.amountNaira ?? null,
+          source_movement_id: durableMovement.sourceMovementId ?? null,
+          corrects_movement_id: durableMovement.correctsMovementId ?? null,
+          cancels_dispatch: durableMovement.cancelsDispatch ?? false,
+          reference: durableMovement.reference,
+          destination: durableMovement.destination,
+          note: durableMovement.note,
+          created_at: durableMovement.createdAt,
+          device_time: durableMovement.deviceTime,
         };
       const duplicateMovement = await insertOrConfirmDuplicate(
         supabase.from("movements").insert(payload).select("id"),
         async () => {
           const { data, error } = await supabase.from("movements").select("*").eq("id", movement.id).maybeSingle();
-          return { data: matchesPayload(data, payload) ? data : null, error };
+          return { data: data ? confirmMovementBusinessFields(data, payload) && data : null, error };
         },
         "Movement",
       );
 
-      if (movement.runId && movement.type === "out") {
+      if (durableMovement.runId && durableMovement.type === "out") {
         const line = {
-          workspace_id: movement.workspaceId,
-          run_id: movement.runId,
-          movement_id: movement.id,
+          id: durableMovement.runLineId,
+          workspace_id: durableMovement.workspaceId,
+          run_id: durableMovement.runId,
+          movement_id: durableMovement.id,
         };
         await insertOrConfirmDuplicate(
           supabase.from("dispatch_run_lines").insert(line),
-          () => supabase.from("dispatch_run_lines").select("movement_id")
-            .eq("workspace_id", movement.workspaceId).eq("run_id", movement.runId!).eq("movement_id", movement.id).maybeSingle(),
+          async () => {
+            const { data, error } = await supabase.from("dispatch_run_lines").select("*").eq("id", durableMovement.runLineId!).maybeSingle();
+            return { data: matchesPayload(data, line) ? data : null, error };
+          },
           "Dispatch run line",
         );
       }
 
       if (!duplicateMovement) {
-        await inventoryDb.transaction("rw", inventoryDb.movements, inventoryDb.items, async () => {
-          const item = await inventoryDb.items.get(movement.itemId);
-          if (item) await inventoryDb.items.put({ ...item, onHand: item.onHand + signedQty(movement) });
-          await inventoryDb.movements.update(movement.id, { syncStatus: "synced", syncError: undefined, includedInBase: true });
+        await db.transaction("rw", db.movements, db.items, async () => {
+          const item = await db.items.get(movement.itemId);
+          if (item) await db.items.put({ ...item, onHand: item.onHand + signedQty(movement) });
+          await db.movements.update(movement.id, { syncStatus: "synced", syncError: undefined, includedInBase: true });
         });
         synced += 1;
       } else {
@@ -142,10 +174,10 @@ export async function syncPendingMovements(
           .eq("workspace_id", movement.workspaceId)
           .eq("item_id", movement.itemId)
           .maybeSingle();
-        await inventoryDb.transaction("rw", inventoryDb.movements, inventoryDb.items, async () => {
-          const item = await inventoryDb.items.get(movement.itemId);
-          if (item && level) await inventoryDb.items.put({ ...item, onHand: Number(level.on_hand) });
-          await inventoryDb.movements.update(movement.id, {
+        await db.transaction("rw", db.movements, db.items, async () => {
+          const item = await db.items.get(movement.itemId);
+          if (item && level) await db.items.put({ ...item, onHand: Number(level.on_hand) });
+          await db.movements.update(movement.id, {
             syncStatus: "synced",
             syncError: undefined,
             includedInBase: Boolean(level),
@@ -156,7 +188,7 @@ export async function syncPendingMovements(
     } catch (error) {
       const description = describeSyncError(error);
       errors.push(description);
-      await inventoryDb.movements.update(movement.id, {
+      await db.movements.update(movement.id, {
         syncStatus: "failed",
         syncError: description,
       });
