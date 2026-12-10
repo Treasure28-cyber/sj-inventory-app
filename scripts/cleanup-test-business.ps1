@@ -3,20 +3,38 @@ param(
   [Parameter(Mandatory = $true)]
   [Guid] $WorkspaceId,
 
-  [Parameter(Mandatory = $true)]
   [string] $BackupRoot,
+
+  [switch] $DryRun,
 
   [switch] $Apply
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not $Apply) {
-  Write-Output "Review only. No database connection was opened and no files were written."
-  Write-Output "After review, set PGSERVICE to a privileged PostgreSQL service, choose a secure backup directory, and rerun with -Apply."
+if ($DryRun -and $Apply) {
+  throw "Choose either -DryRun or -Apply, not both."
+}
+
+if ($DryRun) {
+  if (-not $env:PGSERVICE) {
+    throw "Set PGSERVICE to a read-only or database-owner PostgreSQL service configured outside this script."
+  }
+  $psql = Get-Command psql -ErrorAction Stop
+  & $psql.Source --no-psqlrc --quiet --set ON_ERROR_STOP=1 --set "target_workspace=$WorkspaceId" --file (Join-Path $PSScriptRoot "cleanup-test-business-dry-run.sql")
+  if ($LASTEXITCODE -ne 0) { throw "Dry-run count query failed." }
   exit 0
 }
 
+if (-not $Apply) {
+  Write-Output "Review only. No database connection was opened and no files were written."
+  Write-Output "For row counts, set PGSERVICE and rerun with -DryRun. For backup and cleanup, set PGSERVICE to a database-owner service, choose a secure backup directory, and rerun with -Apply."
+  exit 0
+}
+
+if (-not $BackupRoot) {
+  throw "-BackupRoot is required with -Apply."
+}
 if (-not $env:PGSERVICE) {
   throw "Set PGSERVICE to a PostgreSQL service configured outside this script (prefer a pgpass file)."
 }
