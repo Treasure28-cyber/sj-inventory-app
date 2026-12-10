@@ -11,6 +11,7 @@ import {
   Check,
   ChevronDown,
   LoaderCircle,
+  Plus,
   Search,
   X,
 } from "lucide-react";
@@ -27,7 +28,7 @@ import { ExportButtons } from "@/components/export-buttons";
 import type { ExportColumn, ExportGroup, ExportRow } from "@/lib/export-types";
 import { buildDailyReportRows, type DailyDelivery, type DailyMovement, type DailyReportProduct } from "@/lib/daily-report";
 import { isAuthenticationError, redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
-import { totalUnsettled, type DeliveryEvent } from "@/lib/dispatch-settlement";
+import { fetchAllPages } from "@/lib/supabase-pagination";
 
 type MovementType = "in" | "out" | "return" | "adjust";
 type Section = "Home" | "Stock" | "History" | "Reports";
@@ -170,24 +171,21 @@ function useInventorySnapshot() {
       .filter((movement) => movement.syncStatus !== "synced").toArray();
     let confirmedIds: string[] = [];
     if (queuedLocal.length) {
-      const { data: confirmed } = await supabase.from("movements").select("id")
-        .eq("workspace_id", currentWorkspace).in("id", queuedLocal.map((movement) => movement.id));
-      confirmedIds = (confirmed ?? []).map((row) => row.id as string);
+      const batches = await Promise.all(Array.from({ length: Math.ceil(queuedLocal.length / 1000) }, (_, index) =>
+        fetchAllPages(supabase.from("movements").select("id").eq("workspace_id", currentWorkspace)
+          .in("id", queuedLocal.slice(index * 1000, (index + 1) * 1000).map((movement) => movement.id)).order("id"))));
+      confirmedIds = batches.flat().map((row) => row.id as string);
     }
 
-    const [clientResult, itemResult, levelsResult, riderResult] = await Promise.all([
-      supabase.from("clients").select("id,workspace_id,name").eq("workspace_id", currentWorkspace).order("name"),
-      supabase.from("items").select("id,workspace_id,client_id,name,sku,unit,reorder_level").eq("workspace_id", currentWorkspace).order("name"),
-      supabase.from("stock_levels").select("item_id,on_hand").eq("workspace_id", currentWorkspace),
-      supabase.from("riders").select("id,workspace_id,name,active").eq("workspace_id", currentWorkspace),
+    const [clientRows, itemRows, levelRows, riderRows] = await Promise.all([
+      fetchAllPages(supabase.from("clients").select("id,workspace_id,name").eq("workspace_id", currentWorkspace).order("name").order("id")),
+      fetchAllPages(supabase.from("items").select("id,workspace_id,client_id,name,sku,unit,reorder_level").eq("workspace_id", currentWorkspace).order("name").order("id")),
+      fetchAllPages(supabase.from("stock_levels").select("item_id,on_hand").eq("workspace_id", currentWorkspace).order("item_id")),
+      fetchAllPages(supabase.from("riders").select("id,workspace_id,name,active").eq("workspace_id", currentWorkspace).order("id")),
     ]);
-    if (clientResult.error) throw clientResult.error;
-    if (itemResult.error) throw itemResult.error;
-    if (levelsResult.error) throw levelsResult.error;
-    if (riderResult.error) throw riderResult.error;
-    const levels = new Map(levelsResult.data.map((row) => [row.item_id, Number(row.on_hand)]));
-    const nextClients: CachedClient[] = clientResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name }));
-    const nextItems: CachedItem[] = itemResult.data.map((row) => ({
+    const levels = new Map(levelRows.map((row) => [row.item_id, Number(row.on_hand)]));
+    const nextClients: CachedClient[] = clientRows.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name }));
+    const nextItems: CachedItem[] = itemRows.map((row) => ({
       id: row.id,
       workspaceId: row.workspace_id,
       clientId: row.client_id,
@@ -197,7 +195,7 @@ function useInventorySnapshot() {
       reorderLevel: Number(row.reorder_level),
       onHand: levels.get(row.id) ?? 0,
     }));
-    const nextRiders: CachedRider[] = riderResult.data.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name, active: row.active }));
+    const nextRiders: CachedRider[] = riderRows.map((row) => ({ id: row.id, workspaceId: row.workspace_id, name: row.name, active: row.active }));
 
     await inventoryDb.transaction("rw", inventoryDb.clients, inventoryDb.items, inventoryDb.riders, inventoryDb.movements, inventoryDb.settings, async () => {
       await inventoryDb.clients.where("workspaceId").equals(currentWorkspace).delete();
@@ -328,8 +326,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const [todayRows, setTodayRows] = useState<MovementRow[]>([]);
   const [recentRows, setRecentRows] = useState<MovementRow[]>([]);
   const [riderRows, setRiderRows] = useState<MovementRow[]>([]);
-  const [settlementLines, setSettlementLines] = useState<Array<{ id: string; movementId: string }>>([]);
-  const [deliveryEvents, setDeliveryEvents] = useState<Array<DeliveryEvent & { createdAt: string }>>([]);
+  const [lineBalances, setLineBalances] = useState<Array<{ riderId: string; remaining: number }>>([]);
   const [deliveredToday, setDeliveredToday] = useState(0);
   const [riderBalanceConfirmed, setRiderBalanceConfirmed] = useState(false);
   const [metricError, setMetricError] = useState("");
@@ -347,8 +344,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const dispatched = combinedToday.filter((row) => row.type === "out").reduce((sum, row) => sum + row.qty, 0);
   const returnedToday = combinedToday.filter((row) => row.type === "return").reduce((sum, row) => sum + row.qty, 0);
   const totalsByUnit = [...data.items.reduce((totals, item) => totals.set(item.unit, (totals.get(item.unit) ?? 0) + item.onHand), new Map<string, number>())];
-  const riderBalanceMovements = riderRows.filter((row): row is MovementRow & { type: "out" | "return" | "adjust" } => row.type !== "in");
-  const stillWithRiders = totalUnsettled(riderBalanceMovements, settlementLines, deliveryEvents);
+  const stillWithRiders = lineBalances.reduce((sum, line) => sum + line.remaining, 0);
+  const ridersOutside = new Set(lineBalances.filter((line) => line.remaining > 0).map((line) => line.riderId)).size;
   const lowStock = data.items.filter((item) => item.onHand <= item.reorderLevel).sort((a, b) => a.onHand - b.onHand);
   const shownRecent = [...recentRows, ...movements.filter((row) => !online || row.syncStatus !== "synced")]
     .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
@@ -365,32 +362,14 @@ function HomeDashboard({ data }: { data: InventoryData }) {
     const load = async () => {
       try {
         await requireActiveSession(supabase);
-        const loadToday = async () => {
-          const collected: Record<string, unknown>[] = [];
-          for (let offset = 0; ; offset += 1000) {
-            const result = await supabase.from("movement_entry_times")
+        const loadToday = async () => fetchAllPages(supabase.from("movement_entry_times")
               .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
               .eq("workspace_id", workspaceId).gte("entry_time", todayStart.toISOString()).lt("entry_time", tomorrow.toISOString())
-              .order("entry_time", { ascending: false }).range(offset, offset + 999);
-            if (result.error) throw result.error;
-            collected.push(...result.data);
-            if (result.data.length < 1000) break;
-          }
-          return collected;
-        };
-        const loadRiderRows = async () => {
-          const collected: Record<string, unknown>[] = [];
-          for (let offset = 0; ; offset += 1000) {
-            const result = await supabase.from("movement_entry_times")
+              .order("entry_time", { ascending: false }));
+        const loadRiderRows = async () => fetchAllPages(supabase.from("movement_entry_times")
               .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,source_movement_id,corrects_movement_id,cancels_dispatch")
               .eq("workspace_id", workspaceId).in("type", ["out", "return", "adjust"])
-              .range(offset, offset + 999);
-            if (result.error) throw result.error;
-            collected.push(...result.data);
-            if (result.data.length < 1000) break;
-          }
-          return collected;
-        };
+              .order("id"));
         const [dayRows, recentResult, riderRowsResult] = await Promise.all([
           loadToday(),
           supabase.from("movement_entry_times").select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,entry_time")
@@ -398,16 +377,12 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           loadRiderRows(),
         ]);
         if (recentResult.error) throw recentResult.error;
-        const [deliveryResult, lineResult] = await Promise.all([
-          supabase.from("dispatch_delivery_entry_times").select("dispatch_line_id,qty_delta,entry_time").eq("workspace_id", workspaceId),
-          supabase.from("dispatch_run_lines").select("id,movement_id").eq("workspace_id", workspaceId),
+        const [deliveryRows, balances] = await Promise.all([
+          fetchAllPages(supabase.from("dispatch_delivery_entry_times").select("dispatch_line_id,qty_delta,entry_time").eq("workspace_id", workspaceId).order("id")),
+          fetchAllPages(supabase.from("dispatch_line_balances").select("dispatch_line_id,rider_id,remaining").eq("workspace_id", workspaceId).order("dispatch_line_id")),
         ]);
-        if (deliveryResult.error) throw deliveryResult.error;
-        if (lineResult.error) throw lineResult.error;
-        const localDayStart = new Date(); localDayStart.setHours(0, 0, 0, 0);
-        const localDayEnd = new Date(localDayStart); localDayEnd.setDate(localDayEnd.getDate() + 1);
-        const dailyDelivered = (deliveryResult.data ?? []).filter((row) => {
-          const time = Date.parse(row.entry_time); return time >= localDayStart.getTime() && time < localDayEnd.getTime();
+        const dailyDelivered = deliveryRows.filter((row) => {
+          const time = Date.parse(row.entry_time); return time >= todayStart.getTime() && time < tomorrow.getTime();
         }).reduce((sum, row) => sum + Number(row.qty_delta), 0);
         const toRow = (row: Record<string, unknown>): MovementRow => ({
           id: String(row.id), workspaceId: String(row.workspace_id), itemId: String(row.item_id), userId: String(row.user_id),
@@ -423,8 +398,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
           setTodayRows(dayRows.map((row) => toRow(row)));
           setRecentRows(recentResult.data.map((row) => toRow(row)));
           setRiderRows(riderRowsResult.map((row) => toRow(row)));
-          setSettlementLines((lineResult.data ?? []).map((line) => ({ id: line.id, movementId: line.movement_id })));
-          setDeliveryEvents((deliveryResult.data ?? []).map((event) => ({ dispatchLineId: event.dispatch_line_id, qtyDelta: Number(event.qty_delta), createdAt: event.entry_time })));
+          setLineBalances(balances.filter((row) => Number(row.remaining) > 0).map((row) => ({ riderId: row.rider_id, remaining: Number(row.remaining) })));
           setDeliveredToday(dailyDelivered);
           setRiderBalanceConfirmed(true);
           setMetricError("");
@@ -452,7 +426,7 @@ function HomeDashboard({ data }: { data: InventoryData }) {
 
   return <>
     <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
-    <section className="mt-5 flex flex-wrap gap-3"><Link href="/record" className="flex min-h-14 items-center justify-center rounded-xl bg-slate-700 px-4 text-sm font-semibold text-white hover:bg-slate-800 sm:px-8">Dispatch goods</Link><Link href="/settlements" className="flex min-h-14 items-center justify-center rounded-xl border border-primary bg-white px-4 text-sm font-semibold text-primary hover:bg-blue-50 sm:px-8">Close day</Link></section>
+    <section className="mt-5 flex flex-wrap gap-3"><Link href="/record" className="flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark sm:px-8"><ArrowUpFromLine size={18} />Dispatch goods</Link><Link href="/settlements" className="flex min-h-14 items-center justify-center gap-2 rounded-xl border border-primary bg-white px-4 text-sm font-semibold text-primary hover:bg-blue-50 sm:px-8"><ArrowDownToLine size={17} />Close day{stillWithRiders > 0 && <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs">{ridersOutside} {ridersOutside === 1 ? "rider has" : "riders have"} goods outside</span>}</Link></section>
     {showingStaleData ? <StaleDataNotice onRetry={retryHome} /> : (data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel="Try again" onAction={data.error ? () => void data.refreshOnline().catch(() => {}) : () => setMetricRefreshKey((key) => key + 1)} /></div>}
     <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-5"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Delivered today</p><p>{riderBalanceConfirmed ? formatQuantity(deliveredToday) : "Cannot confirm deliveries"}</p></div><div><p>Still with riders</p><p>{riderBalanceConfirmed ? formatQuantity(stillWithRiders) : "Cannot confirm what is still out"}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients · {homeClientCount} {homeClientCount === 1 ? "client" : "clients"}</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>
 
@@ -547,29 +521,20 @@ function DailyReports({ data }: { data: InventoryData }) {
         const deliveries: DailyDelivery[] = [];
         const dayAfter = new Date(`${date}T00:00:00.000Z`);
         dayAfter.setUTCDate(dayAfter.getUTCDate() + 1);
-        for (let offset = 0; ; offset += 1000) {
-          const query = supabase.from("movement_entry_times").select("item_id,type,qty,entry_time")
+        const movementRows = await fetchAllPages(supabase.from("movement_entry_times").select("item_id,type,qty,entry_time")
             .eq("workspace_id", workspaceId).lt("entry_time", dayAfter.toISOString())
             .order("entry_time", { ascending: true })
-            .range(offset, offset + 999);
-          const result = await query;
-          if (result.error) throw result.error;
-          movements.push(...result.data.map((row) => ({
+        );
+        movements.push(...movementRows.map((row) => ({
             itemId: row.item_id,
             type: row.type as DailyMovement["type"],
             qty: Number(row.qty),
             createdAt: row.entry_time,
           })));
-          if (result.data.length < 1000) break;
-        }
-        for (let offset = 0; ; offset += 1000) {
-          const result = await supabase.from("dispatch_delivery_entry_times").select("item_id,qty_delta,entry_time")
+        const deliveryRows = await fetchAllPages(supabase.from("dispatch_delivery_entry_times").select("item_id,qty_delta,entry_time")
             .eq("workspace_id", workspaceId).gte("entry_time", `${date}T00:00:00.000Z`).lt("entry_time", dayAfter.toISOString())
-            .range(offset, offset + 999);
-          if (result.error) throw result.error;
-          deliveries.push(...result.data.map((row) => ({ itemId: row.item_id, qtyDelta: Number(row.qty_delta), createdAt: row.entry_time })));
-          if (result.data.length < 1000) break;
-        }
+        );
+        deliveries.push(...deliveryRows.map((row) => ({ itemId: row.item_id, qtyDelta: Number(row.qty_delta), createdAt: row.entry_time })));
         const clientNames = new Map(clients.map((client) => [client.id, client.name]));
         const products: DailyReportProduct[] = items
           .filter((item) => !clientFilter || item.clientId === clientFilter)
@@ -658,6 +623,15 @@ function StockBrowser({ data }: { data: InventoryData }) {
   const [levelErrorDetail, setLevelErrorDetail] = useState("");
   const [levelErrorFieldId, setLevelErrorFieldId] = useState<string | undefined>();
   const [levelMessage, setLevelMessage] = useState("");
+  const [catalogActionError, setCatalogActionError] = useState("");
+  const [addingForClient, setAddingForClient] = useState("");
+  const [newProductName, setNewProductName] = useState("");
+  const [newProductUnit, setNewProductUnit] = useState("");
+  const [newProductCode, setNewProductCode] = useState("");
+  const [newProductReorderLevel, setNewProductReorderLevel] = useState("5");
+  const [newProductUnitError, setNewProductUnitError] = useState("");
+  const [savingNewProduct, setSavingNewProduct] = useState(false);
+  const [productAdded, setProductAdded] = useState<{ clientId: string; clientName: string; itemId: string } | null>(null);
   const clientById = new Map(data.clients.map((client) => [client.id, client]));
   const filtered = data.items.filter((item) => {
     if (clientFilter && item.clientId !== clientFilter) return false;
@@ -731,6 +705,49 @@ function StockBrowser({ data }: { data: InventoryData }) {
     setLevelMessage("");
   }
 
+  async function addProduct(clientId: string) {
+    if (addingForClient === clientId) { setAddingForClient(""); return; }
+    setAddingForClient(clientId); setNewProductName(""); setNewProductUnit(""); setNewProductCode(""); setNewProductReorderLevel("5"); setNewProductUnitError(""); setCatalogActionError(""); setProductAdded(null);
+  }
+
+  async function saveNewProduct(clientId: string) {
+    const name = newProductName.trim(); const unit = newProductUnit.trim();
+    const unitError = validateUnitLabel(unit);
+    if (!name) { setCatalogActionError("Enter a product name."); return; }
+    if (unitError) { setNewProductUnitError(unitError); setCatalogActionError(unitError); return; }
+    const reorderLevel = Number(newProductReorderLevel);
+    if (!Number.isInteger(reorderLevel) || reorderLevel < 0) { setCatalogActionError("Enter a whole number of zero or more."); return; }
+    if (!data.online || !navigator.onLine) { setCatalogActionError("Connect to the internet to save a new product."); return; }
+    setSavingNewProduct(true); setCatalogActionError("");
+    try {
+      const { data: row, error } = await data.supabase.from("items").insert({ workspace_id: data.workspaceId, client_id: clientId, name, unit, sku: newProductCode.trim() || null, reorder_level: reorderLevel }).select("id,workspace_id,client_id,name,sku,unit,reorder_level").single();
+      if (error) throw error;
+      const item: CachedItem = { id: row.id, workspaceId: row.workspace_id, clientId: row.client_id, name: row.name, sku: row.sku, unit: row.unit, reorderLevel: Number(row.reorder_level), onHand: 0 };
+      await inventoryDb.items.put(item);
+      await data.refreshOnline();
+      setProductAdded({ clientId, clientName: clientById.get(clientId)?.name ?? "Client", itemId: item.id });
+      setAddingForClient("");
+      window.dispatchEvent(new Event("sj-inventory-updated"));
+    } catch (cause) { setCatalogActionError(formatErrorDetails(cause)); }
+    finally { setSavingNewProduct(false); }
+  }
+
+  function renderAddProductPanel(clientId: string) {
+    if (addingForClient !== clientId) return null;
+    const unitChoices = ["pieces", "bags", "cartons", "rolls"];
+    return <div role="region" aria-label="Add product" className="fixed inset-x-0 bottom-0 z-40 max-h-[90dvh] overflow-y-auto rounded-t-2xl border border-border bg-white p-4 shadow-2xl sm:static sm:mt-3 sm:max-h-none sm:rounded-xl sm:p-4 sm:shadow-none">
+      <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-300 sm:hidden" />
+      <div className="space-y-4">
+        <div><label htmlFor={`stock-product-name-${clientId}`} className="mb-1 block text-sm font-semibold">Product name</label><input id={`stock-product-name-${clientId}`} autoComplete="off" value={newProductName} onChange={(event) => setNewProductName(event.target.value)} className="h-12 w-full rounded-lg border border-border px-3 text-base" /></div>
+        <div><label htmlFor={`stock-product-unit-${clientId}`} className="mb-2 block text-sm font-semibold">Unit</label><div className="mb-2 flex flex-wrap gap-2">{unitChoices.map((unit) => <button key={unit} type="button" onClick={() => { setNewProductUnit(unit); setNewProductUnitError(""); }} className={`min-h-11 rounded-lg border px-3 text-sm font-medium ${newProductUnit === unit ? "border-primary bg-blue-50 text-primary" : "border-border bg-white"}`}>{unit}</button>)}</div><input id={`stock-product-unit-${clientId}`} autoComplete="off" maxLength={UNIT_LABEL_MAX_LENGTH} value={newProductUnit} onChange={(event) => { setNewProductUnit(event.target.value); setNewProductUnitError(""); }} aria-invalid={Boolean(newProductUnitError)} placeholder="Or type a unit" className="h-12 w-full rounded-lg border border-border px-3 text-base" />{newProductUnitError && <p role="alert" className="mt-1 text-sm text-error">{newProductUnitError}</p>}</div>
+        <div><label className="mb-2 block text-sm font-semibold">Low-stock alert</label><div className="grid grid-cols-[48px_minmax(0,1fr)_48px] gap-2"><button type="button" aria-label="Decrease low-stock alert" onClick={() => setNewProductReorderLevel(String(Math.max(0, Number(newProductReorderLevel || 0) - 1)))} className="min-h-12 rounded-lg border border-border">−</button><input aria-label="Low-stock alert quantity" type="number" min="0" step="1" value={newProductReorderLevel} onChange={(event) => setNewProductReorderLevel(event.target.value)} className="h-12 w-full rounded-lg border border-border px-3 text-center" /><button type="button" aria-label="Increase low-stock alert" onClick={() => setNewProductReorderLevel(String(Number(newProductReorderLevel || 0) + 1))} className="min-h-12 rounded-lg border border-border">+</button></div></div>
+        <details><summary className="min-h-11 cursor-pointer py-2 text-sm font-semibold text-primary">More options</summary><div className="pt-2"><label htmlFor={`stock-product-code-${clientId}`} className="mb-1 block text-sm font-medium">Product code</label><input id={`stock-product-code-${clientId}`} autoComplete="off" value={newProductCode} onChange={(event) => setNewProductCode(event.target.value)} className="h-12 w-full rounded-lg border border-border px-3" /></div></details>
+        {catalogActionError && <ActionFeedback kind="error" message={catalogActionError} onDismiss={() => setCatalogActionError("")} />}
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end"><button type="button" onClick={() => setAddingForClient("")} className="min-h-12 rounded-lg px-4 text-sm font-medium text-muted">Cancel</button><button type="button" disabled={savingNewProduct} onClick={() => void saveNewProduct(clientId)} className="min-h-12 rounded-lg bg-primary px-4 text-sm font-semibold text-white disabled:opacity-50">{savingNewProduct ? "Saving…" : "Save product"}</button></div>
+      </div>
+    </div>;
+  }
+
   function renderItemEditor(item: CachedItem) {
     if (editingItemId !== item.id) return null;
     return <form onSubmit={(event) => { event.preventDefault(); void saveItemDetails(item); }} className="rounded-xl border border-border bg-slate-50 p-3">
@@ -761,13 +778,14 @@ function StockBrowser({ data }: { data: InventoryData }) {
 
   return <>
     <div><p className="text-sm font-medium text-primary">Inventory</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Stock</h1><p className="mt-1.5 text-sm text-muted">{stockAsOf} · {filtered.length} {filtered.length === 1 ? "item" : "items"} across {clientCount} {clientCount === 1 ? "client" : "clients"}</p></div>
-    <div className="mt-5"><Link href="/receive" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowDownToLine size={18} /> Receive goods</Link></div>
+    <div className="mt-5 flex flex-wrap gap-3"><Link href="/receive" className="inline-flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-5 text-sm font-semibold text-white hover:bg-primary-dark"><ArrowDownToLine size={18} /> Receive goods</Link></div>
+    {productAdded && <div role="status" className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">Product added. Stock is 0 until you receive goods. <Link href={`/receive?clientId=${encodeURIComponent(productAdded.clientId)}&itemId=${encodeURIComponent(productAdded.itemId)}`} className="ml-1 font-semibold underline">Receive goods for it</Link></div>}
     {data.error && <div className="mt-5"><ActionFeedback kind="error" message={data.error} details={data.errorDetail || undefined} onDismiss={data.dismissError} actionLabel="Try again" onAction={() => void data.refreshOnline()} /></div>}
     <section className="mt-5 flex flex-col gap-3 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_10px_rgba(30,64,175,0.04)] sm:p-5 md:flex-row md:items-center">
       <div className="relative min-w-0 md:flex-1"><Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" /><input autoComplete="off" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search items..." aria-label="Search items" className="h-12 w-full rounded-xl border border-border pl-11 pr-4 text-sm outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
       <div className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1 sm:-mx-5 sm:px-5 md:mx-0 md:max-w-[62%] md:px-0" aria-label="Filter stock by client">
         <button type="button" aria-pressed={!clientFilter} onClick={() => setClientFilter("")} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-semibold transition ${!clientFilter ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>All clients</button>
-        {data.clients.map((client) => <button key={client.id} type="button" aria-pressed={clientFilter === client.id} onClick={() => setClientFilter(client.id)} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${clientFilter === client.id ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>{client.name}</button>)}
+      {data.clients.map((client) => <button key={client.id} type="button" aria-pressed={clientFilter === client.id} onClick={() => setClientFilter(client.id)} className={`min-h-10 shrink-0 rounded-full px-4 text-sm font-medium transition ${clientFilter === client.id ? "bg-primary text-white" : "bg-surface text-slate-700 hover:bg-blue-100"}`}>{client.name}</button>)}
       </div>
     </section>
     {levelMessage && <div className="mt-4"><ActionFeedback kind="success" message={levelMessage} onDismiss={() => setLevelMessage("")} /></div>}
@@ -782,7 +800,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
             const isLow = item.onHand <= item.reorderLevel;
             const editing = editingItemId === item.id;
             return <Fragment key={item.id}>
-              {!clientFilter && (index === 0 || filtered[index - 1].clientId !== item.clientId) && <tr className="bg-slate-50"><td colSpan={4} className="px-5 py-3 text-sm font-semibold text-primary-dark">{client?.name ?? "Client"}</td></tr>}
+              {(index === 0 || filtered[index - 1].clientId !== item.clientId) && <><tr className="bg-slate-50"><td colSpan={4} className="px-5 py-3 text-sm font-semibold text-primary-dark"><div className="flex items-center justify-between">{client?.name ?? "Client"}<button type="button" onClick={() => client && void addProduct(client.id)} className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-primary px-4 text-sm font-semibold text-primary"><Plus size={16} />Add product</button></div></td></tr>{client && addingForClient === client.id && <tr><td colSpan={4} className="px-4 pb-3">{renderAddProductPanel(client.id)}</td></tr>}</>}
               <tr>
                 <td className="px-5 py-4"><p className="font-semibold text-foreground">{item.name}</p>{item.sku && <p className="mt-1 text-xs text-muted">SKU {item.sku}</p>}</td>
                 <td className="px-5 py-4 text-sm text-muted">{client?.name ?? "Client"}</td>
@@ -801,7 +819,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
         const client = clientById.get(item.clientId);
         const isLow = item.onHand <= item.reorderLevel;
         const editing = editingItemId === item.id;
-        return <Fragment key={item.id}>{!clientFilter && (index === 0 || filtered[index - 1].clientId !== item.clientId) && <li className="bg-slate-50 px-4 py-3 text-sm font-semibold text-primary-dark">{client?.name ?? "Client"}</li>}<li className="px-4 py-4">
+        return <Fragment key={item.id}>{(index === 0 || filtered[index - 1].clientId !== item.clientId) && <li className="bg-slate-50 px-4 py-2 text-sm font-semibold text-primary-dark"><div className="flex items-center justify-between">{client?.name ?? "Client"}<button type="button" onClick={() => client && void addProduct(client.id)} className="inline-flex min-h-12 items-center gap-2 rounded-xl border border-primary px-3 text-sm font-semibold text-primary"><Plus size={15} />Add product</button></div>{client && renderAddProductPanel(client.id)}</li>}<li className="px-4 py-4">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0"><p className="truncate text-sm font-semibold text-foreground">{item.name}</p><p className="mt-1 truncate text-xs text-muted">{client?.name ?? "Client"}{item.sku ? ` · ${item.sku}` : ""}</p></div>
             <span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${isLow ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}`}>{isLow ? "Low" : "In stock"}</span>
@@ -811,7 +829,7 @@ function StockBrowser({ data }: { data: InventoryData }) {
         </li></Fragment>;
       })}</ul>
     </section>}
-    {!data.loading && !filtered.length && <div className="mt-4 rounded-2xl border border-border bg-white px-6 py-12 text-center"><Boxes size={27} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{data.items.length ? "No products found" : "Your inventory is ready to set up"}</p><p className="mt-1 text-sm text-muted">{data.items.length ? "Try another search or client." : "Add a client business and its first products to start tracking stock."}</p>{!data.items.length && <Link href="/record" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Set up inventory</Link>}</div>}
+    {!data.loading && !filtered.length && <div className="mt-4 rounded-2xl border border-border bg-white px-6 py-12 text-center"><Boxes size={27} className="mx-auto text-primary" /><p className="mt-3 text-sm font-semibold text-foreground">{data.items.length ? "No products found" : "Your inventory is ready to set up"}</p><p className="mt-1 text-sm text-muted">{data.items.length ? "Try another search or client." : "Add a client business and its first products to start tracking stock."}</p>{!data.items.length && <Link href="/receive" className="mt-4 inline-flex min-h-11 items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark">Receive goods</Link>}</div>}
     {data.loading && <p className="mt-5 text-center text-xs text-muted">Loading your stock…</p>}
   </>;
 }
@@ -887,20 +905,19 @@ function MovementHistory({ data }: { data: InventoryData }) {
           let query = supabase.from("movement_entry_times")
             .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,run_id,source_movement_id,corrects_movement_id,cancels_dispatch,entry_time")
             .eq("workspace_id", workspaceId)
-            .order("entry_time", { ascending: false })
-            .range(page * 100, page * 100 + 99);
+            .order("entry_time", { ascending: false }).order("id");
           if (itemFilter) query = query.eq("item_id", itemFilter);
           if (typeFilter) query = query.eq("type", typeFilter);
           if (fromDate) query = query.gte("created_at", dateStart(fromDate));
           if (toDate) query = query.lt("created_at", dateAfterEnd(toDate));
-          const { data: remote, error } = await query;
-          if (error) throw error;
-          fetched = remote.map((row) => ({
+          const remote = await query.range(page * 100, page * 100 + 99);
+          if (remote.error) throw remote.error;
+          fetched = remote.data.map((row) => ({
             id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
             type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
             note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, runId: row.run_id, sourceMovementId: row.source_movement_id, correctsMovementId: row.corrects_movement_id, cancelsDispatch: row.cancels_dispatch, syncStatus: "synced", includedInBase: true,
           }));
-          nextHasMore = remote.length === 100;
+          nextHasMore = remote.data.length === 100;
           await inventoryDb.movements.bulkPut(fetched as LocalMovement[]);
         } else {
           fetched = movementsRef.current;
@@ -1001,26 +1018,21 @@ function MovementHistory({ data }: { data: InventoryData }) {
     let allRows: MovementRow[] = [];
     if (data.online && data.workspaceId) {
       await requireActiveSession(data.supabase);
-      for (let offset = 0; ; offset += 1000) {
-        let query = data.supabase.from("movement_entry_times")
+      let query = data.supabase.from("movement_entry_times")
           .select("id,workspace_id,item_id,user_id,type,qty,reference,destination,note,created_at,device_time,rider_id,run_id,source_movement_id,corrects_movement_id,cancels_dispatch,entry_time")
-        .eq("workspace_id", data.workspaceId).order("entry_time", { ascending: false })
-          .range(offset, offset + 999);
+        .eq("workspace_id", data.workspaceId).order("entry_time", { ascending: false }).order("id");
         if (itemFilter) query = query.eq("item_id", itemFilter);
         if (typeFilter) query = query.eq("type", typeFilter);
         if (fromDate) query = query.gte("created_at", dateStart(fromDate));
         if (toDate) query = query.lt("created_at", dateAfterEnd(toDate));
-        const result = await query;
-        if (result.error) throw result.error;
-        const batch: MovementRow[] = result.data.map((row) => ({
+        const result = await fetchAllPages(query);
+        const batch: MovementRow[] = result.map((row) => ({
           id: row.id, workspaceId: row.workspace_id, itemId: row.item_id, userId: row.user_id,
           type: row.type as MovementType, qty: Number(row.qty), reference: row.reference, destination: row.destination,
           note: row.note, createdAt: row.created_at, deviceTime: row.entry_time ?? row.device_time, riderId: row.rider_id, runId: row.run_id, sourceMovementId: row.source_movement_id, correctsMovementId: row.corrects_movement_id, cancelsDispatch: row.cancels_dispatch, syncStatus: "synced", includedInBase: true,
         }));
         allRows.push(...batch);
         await inventoryDb.movements.bulkPut(batch as LocalMovement[]);
-        if (result.data.length < 1000) break;
-      }
     } else {
       allRows = [...data.movements];
     }

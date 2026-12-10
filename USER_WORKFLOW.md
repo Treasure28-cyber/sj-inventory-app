@@ -1,6 +1,18 @@
 # SJ Inventory: User Guide and Workflow
 
+Owner handover quick start: [docs/OWNER_QUICK_START.md](docs/OWNER_QUICK_START.md).
+
+## Owner handover security note — 8 December 2026
+
+A read-only production audit found an unscoped owner check in the `public.members` insert and update policies: the inner `m.workspace_id` is compared to itself because the outer column is unqualified. This can let an owner in one workspace add or alter membership rows in another workspace. Do not apply a corrective migration from this note; the owner must review and explicitly approve any production change. The audit also found unnecessary `TRUNCATE`, `TRIGGER`, `REFERENCES`, and `MAINTAIN` ACLs for `anon` and/or `authenticated` on public objects. RLS is enabled for all nine public tables, but it does not protect `TRUNCATE`.
+
+The production export bucket is private. The prepared test-business cleanup procedure is [scripts/cleanup-test-business.ps1](scripts/cleanup-test-business.ps1); it has not been run. It requires a workspace UUID, pauses device writes, makes a consistent client-side CSV backup, checks for the owner membership, and performs deletions in a transaction only when explicitly invoked with `-Apply`.
+
 This guide explains how to sign in, set up a client’s products, record stock changes, and understand what each page is for. The receiving, dispatch, rider, whole-number quantity, and unit-label migrations are live in production.
+
+### Prepared security migration — do not apply until approved
+
+The prepared corrective migration is `supabase/migrations/20261208000100_harden_workspace_members_and_public_grants.sql`. Run it after all migrations through `20261207000300_close_day_settlements.sql` have been applied. Its rollback-safe SQL regression test is `supabase/tests/member_workspace_isolation.test.sql`; run it after the migration and before any deployment. Existing SQL tests are `create_client_with_first_product.test.sql`, `movement_entry_times.test.sql`, and `dispatch_settlement.test.sql`; run all four, in that order, against the local Supabase database. Do not apply the migration to production until the owner confirms approval.
 
 ## What SJ Inventory is for
 
@@ -69,14 +81,11 @@ The central **Dispatch** button opens the Out to rider and Return workflows. **R
 
 **Receive goods** is its own page for adding a client and product catalogue and recording received stock. **Dispatch** records goods going Out to a rider or being Returned by a rider.
 
-1. Open **Receive goods** from Home or Stock.
-2. Under **Client**, choose an existing client or select **Add client**.
-3. Enter the business name. Contact is optional; when entered, it must contain digits only and can be up to 11 digits.
-4. Select **Save client**. The client must be saved before adding products.
-5. Under **Item**, select **Add product**.
-6. Enter the product name. SKU is optional. Enter a short unit label such as `pieces`, `bags`, or `cartons`, and the low-stock alert quantity. Unit labels cannot contain digits; the app shows an inline validation message if the label is invalid.
-7. Select **Save product**. It is now available for that client and begins with **0 on hand**.
-8. Select the product, enter the received quantity and date, then save the receipt to record its starting stock.
+1. Open **Receive goods** from Home or Stock. Catalog creation happens here.
+2. Under **Client**, choose an existing client or open **Add client**.
+3. For a new client, enter the business name and optional contact, then select **Save client**. The client is selected and the **Add product** panel opens automatically.
+4. Enter the product name, unit, and low-stock alert in **Add product**; product code is optional under **More options**. Select **Save product**.
+5. The new product is selected automatically. Enter the quantity received and date, then select **Save receipt**. New products begin at **0 on hand** until a receipt is saved.
 
 Adding a product defines _what_ will be tracked. It does not set a starting stock quantity. Record opening stock through **Receive goods** so the app has a dated record of how it entered the system.
 
@@ -99,7 +108,7 @@ Home is the daily overview. Its **Today** row shows four separate quantities:
 - **Low stock**: products whose on-hand quantity is at or below their low-stock alert.
 - **Recent movements**: the five newest entries, with the movement, quantity, rider when applicable, and entry time. Select **View history** for the full log.
 
-Select **View stock** to investigate a low-stock item or **View history** to review more activity. If there are no products, choose **Set up inventory** to go to Record.
+Select **View stock** to investigate a low-stock item or **View history** to review more activity. If there are no products, choose **Receive goods** to add a client and its first product.
 
 Select **Close day** to settle dispatch lines by rider. Each rider is marked **Open** while any line remains unsettled and **Settled** when all lines are fully returned, delivered, or cancelled. Open a rider to review the product, quantity sent out, destination, and dispatch time. Enter only the returned quantity; delivered is calculated as the remaining quantity. **Mark all delivered** sets every open line's returned quantity to zero. A settlement records returns as ordinary Return movements and delivery as an append-only confirmation that does not change stock. Use **Correct settlement** to add a reasoned correction record. Later dispatches entered for that rider on the same day after a close are allowed and marked **Added after close**.
 
@@ -109,22 +118,22 @@ Use the Stock page to see each product and client separately.
 
 Dispatch has two workflows: **Out to rider** and **Return**. Choose a rider from the list; riders are added, renamed, and deactivated only in **Settings**. If no riders exist, use the Settings link shown on Dispatch.
 
-An Out can contain multiple product lines. Each line requires a client, that client’s product, a whole-number quantity greater than zero, and a non-negative amount typed for that dispatch line. The amount is not a product price. Destination and waybill/reference are optional. The app shows stock on hand and prevents combined lines from exceeding available stock. Dispatch entries are grouped into a run.
+An Out can contain multiple product lines. Each line requires a client, that client’s product, a whole-number quantity greater than zero, and a non-negative amount typed for that dispatch line. The amount is not a product price. Destination and waybill/reference are optional. The app shows stock on hand, prevents combined lines from exceeding available stock, and disables products with zero stock. If a product is missing, use **Receive goods** first. Dispatch has no client or product creation controls. Dispatch entries are grouped into a run.
 
 A Return is selected from the chosen rider’s outstanding Out entries. Its quantity cannot exceed what remains with that rider. A Return is a separate movement that adds stock back; it is not a new receipt. After saving an Out, **Save and start another rider** clears product lines and resets the rider selection. **Clear form** clears product lines while keeping the selected rider.
 
 ### Receive goods: record client stock received
 
-Open the separate **Receive goods** page from Home or Stock. Choose a client and one of that client’s products, enter the quantity received, date, and optional waybill/reference, then save. This records goods received into stock.
+Open the separate **Receive goods** page from Home or Stock. Choose a client and one of that client’s products, enter the quantity received, date, and optional waybill/reference, then select **Save receipt**. This records goods received into stock.
 
 Then:
 
 1. Choose the client business.
-2. Search for and select that client’s product. If it does not exist, add it here after choosing the client.
+2. Search for and select that client’s product. If it does not exist, use **Add product** below the product search. For a new client, save its business name and optional contact with **Add client**; the app selects it and opens **Add product** automatically.
 3. Enter the quantity. Quantities are whole numbers greater than zero; use the minus and plus buttons to decrease or increase by one.
 4. Choose the date the movement occurred. It defaults to today and can be changed for earlier or late entries.
 5. Optionally enter a reference, such as a waybill number.
-6. Select **Save movement**.
+6. Select **Save receipt**.
 
 The confirmation message states the quantity received and resulting on-hand quantity. If the result reaches the low-stock alert, the confirmation also says so. Use Dispatch for Out and Return entries.
 
@@ -139,9 +148,11 @@ Stock is the current inventory list. It groups the essential information for eac
 
 Search by product name, SKU, or client. Filter the list by client. On a phone, products are shown as compact cards; on a larger screen, the list uses a table.
 
+Use **+ Add product** beside a client heading to open the inline product panel. Choose a suggested unit or type one, set the low-stock alert, and optionally enter a product code under **More options**. Saving creates the product at zero stock; **Receive goods for it** opens Receive goods with that client and product selected. Clients are created only from Receive goods; save a new client first, then add its first product.
+
 Use **Edit item** beside an item to change its name, unit label, and low-stock alert. Unit labels must be 1–40 characters and contain no digits. The editor shows an inline error for an invalid label. Saving item details does not change quantities or movements. To change stock, record a movement instead.
 
-If Stock is empty, go to **Receive goods** and add a client and its first product. Record the opening quantity there if goods are already on hand.
+If Stock is empty, go to **Receive goods**, save a client, then add its first product. Record the opening quantity there if goods are already on hand.
 
 ### History: inspect individual movements
 

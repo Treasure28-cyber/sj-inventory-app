@@ -11,6 +11,7 @@ export interface MovementSyncResult {
   synced: number;
   failed: number;
   errors: string[];
+  permanentFailures: number;
 }
 
 function matchesPayload(row: unknown, payload: Record<string, unknown>) {
@@ -45,6 +46,21 @@ function differingBusinessFields(row: unknown, payload: Record<string, unknown>)
 
 function describeSyncError(error: unknown): string {
   return formatErrorDetails(error);
+}
+
+function postgresErrorCode(error: unknown): string {
+  if (!error || typeof error !== "object") return "";
+  const record = error as Record<string, unknown>;
+  const ownCode = typeof record.code === "string" ? record.code : "";
+  if (ownCode) return ownCode;
+  for (const key of ["cause", "error", "details"]) {
+    const nested = record[key];
+    if (nested && typeof nested === "object") {
+      const code = (nested as Record<string, unknown>).code;
+      if (typeof code === "string") return code;
+    }
+  }
+  return "";
 }
 
 function signedQty(movement: LocalMovement) {
@@ -88,6 +104,7 @@ export async function syncPendingMovements(
     .sortBy("createdAt");
 
   let synced = 0;
+  let permanentFailures = 0;
   const errors: string[] = [];
   for (const movement of queued) {
     let durableMovement = movement;
@@ -188,13 +205,25 @@ export async function syncPendingMovements(
     } catch (error) {
       const description = describeSyncError(error);
       errors.push(description);
+      const code = postgresErrorCode(error);
+      const permanent = ["23505", "23514", "23503", "23502", "22P02"].includes(code);
+      if (permanent) permanentFailures += 1;
       await db.movements.update(movement.id, {
         syncStatus: "failed",
         syncError: description,
+        ...(permanent ? { includedInBase: true } : {}),
       });
     }
   }
 
   onFailure(errors.length ? `One or more movements failed to sync: ${errors[0]}` : null);
-  return { synced, failed: errors.length, errors };
+  return { synced, failed: errors.length, errors, permanentFailures };
+}
+
+export async function discardFailedMovements(workspaceId: string, db = inventoryDb) {
+  const failed = await db.movements.where("workspaceId").equals(workspaceId)
+    .filter((movement) => movement.syncStatus === "failed" && movement.includedInBase)
+    .toArray();
+  for (const movement of failed) await db.movements.delete(movement.id);
+  return failed.length;
 }

@@ -7,10 +7,11 @@ import { createClient } from "@/lib/supabase/client";
 import { inventoryDb, type CachedClient, type CachedItem, type LocalMovement } from "@/lib/inventory-db";
 import { syncPendingMovements, type SyncIdentity } from "@/lib/movement-sync";
 import { UNIT_LABEL_MAX_LENGTH, validateUnitLabel } from "@/lib/unit-validation";
-import { SAVE_COPY, validateFirstProduct } from "@/lib/action-feedback-logic";
+import { SAVE_COPY } from "@/lib/action-feedback-logic";
 import { ActionFeedback, type FeedbackKind } from "@/components/action-feedback";
 import { playActionFeedback } from "@/lib/action-feedback";
 import { formatErrorDetails } from "@/lib/error-details";
+import { fetchAllPages } from "@/lib/supabase-pagination";
 import { InvalidSessionError, redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 
 function formatQty(value: number) {
@@ -62,6 +63,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
   const [newItemSku, setNewItemSku] = useState("");
   const [addingItem, setAddingItem] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const quantityRef = useRef<HTMLInputElement>(null);
+  const [pendingReceiveSelection, setPendingReceiveSelection] = useState<{ clientId: string; itemId: string } | null>(null);
   const syncingRef = useRef(false);
 
   const refreshQueue = useCallback(async (workspaceId?: string) => {
@@ -85,20 +88,18 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     if (!member) throw new Error("Your account isn't linked to a business yet. Ask the owner to add you.");
 
     const workspaceId = member.workspace_id as string;
-    const [clientResult, itemResult, levelResult] = await Promise.all([
-      supabase.from("clients").select("id,workspace_id,name").eq("workspace_id", workspaceId).order("name"),
-      supabase.from("items").select("id,workspace_id,client_id,name,sku,unit,reorder_level").eq("workspace_id", workspaceId).order("name"),
-      supabase.from("stock_levels").select("item_id,on_hand").eq("workspace_id", workspaceId),
+    const [clientRows, itemRows, levelRows, movementRows] = await Promise.all([
+      fetchAllPages(supabase.from("clients").select("id,workspace_id,name").eq("workspace_id", workspaceId).order("name").order("id")),
+      fetchAllPages(supabase.from("items").select("id,workspace_id,client_id,name,sku,unit,reorder_level").eq("workspace_id", workspaceId).order("name").order("id")),
+      fetchAllPages(supabase.from("stock_levels").select("item_id,on_hand").eq("workspace_id", workspaceId).order("item_id")),
+      fetchAllPages(supabase.from("movements").select("id,workspace_id,item_id,user_id,type,qty,rider_id,run_id,source_movement_id,corrects_movement_id,note,reference,destination,amount_naira,created_at,device_time,cancels_dispatch").eq("workspace_id", workspaceId).order("id")),
     ]);
-    if (clientResult.error) throw clientResult.error;
-    if (itemResult.error) throw itemResult.error;
-    if (levelResult.error) throw levelResult.error;
 
-    const levelMap = new Map(levelResult.data.map((level) => [level.item_id, Number(level.on_hand)]));
-    const cachedClients: CachedClient[] = clientResult.data.map((client) => ({
+    const levelMap = new Map(levelRows.map((level) => [level.item_id, Number(level.on_hand)]));
+    const cachedClients: CachedClient[] = clientRows.map((client) => ({
       id: client.id, workspaceId: client.workspace_id, name: client.name,
     }));
-    const cachedItems: CachedItem[] = itemResult.data.map((item) => ({
+    const cachedItems: CachedItem[] = itemRows.map((item) => ({
       id: item.id,
       workspaceId: item.workspace_id,
       clientId: item.client_id,
@@ -108,12 +109,22 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       reorderLevel: Number(item.reorder_level),
       onHand: levelMap.get(item.id) ?? 0,
     }));
+    const cachedMovements: LocalMovement[] = movementRows.map((movement) => ({
+      id: movement.id, workspaceId: movement.workspace_id, itemId: movement.item_id, userId: movement.user_id,
+      type: movement.type, qty: Number(movement.qty), riderId: movement.rider_id, runId: movement.run_id,
+      sourceMovementId: movement.source_movement_id, correctsMovementId: movement.corrects_movement_id,
+      amountNaira: movement.amount_naira === null ? null : Number(movement.amount_naira),
+      reference: movement.reference, destination: movement.destination, note: movement.note,
+      createdAt: movement.created_at, deviceTime: movement.device_time ?? movement.created_at,
+      cancelsDispatch: movement.cancels_dispatch, syncStatus: "synced", includedInBase: true,
+    }));
 
     await inventoryDb.transaction("rw", inventoryDb.clients, inventoryDb.items, inventoryDb.movements, inventoryDb.settings, async () => {
       await inventoryDb.clients.where("workspaceId").equals(workspaceId).delete();
       await inventoryDb.items.where("workspaceId").equals(workspaceId).delete();
       await inventoryDb.clients.bulkPut(cachedClients);
       await inventoryDb.items.bulkPut(cachedItems);
+      await inventoryDb.movements.bulkPut(cachedMovements);
       await inventoryDb.settings.bulkPut([
         { key: "workspaceId", value: workspaceId },
         { key: "userId", value: user.id },
@@ -227,6 +238,22 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     };
   }, [refreshCatalog, refreshQueue, supabase, syncQueue]);
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const clientId = params.get("clientId");
+    const itemId = params.get("itemId");
+    if (clientId && itemId) setPendingReceiveSelection({ clientId, itemId });
+  }, []);
+
+  useEffect(() => {
+    if (!pendingReceiveSelection || !clients.some((client) => client.id === pendingReceiveSelection.clientId) || !items.some((item) => item.id === pendingReceiveSelection.itemId && item.clientId === pendingReceiveSelection.clientId)) return;
+    setSelectedClientId(pendingReceiveSelection.clientId);
+    setSelectedItemId(pendingReceiveSelection.itemId);
+    setItemSearch(items.find((item) => item.id === pendingReceiveSelection.itemId)?.name ?? "");
+    setPendingReceiveSelection(null);
+    requestAnimationFrame(() => quantityRef.current?.focus());
+  }, [clients, items, pendingReceiveSelection]);
+
   const selectedClient = clients.find((client) => client.id === selectedClientId);
   const clientItems = items.filter((item) => item.clientId === selectedClientId);
   const matchingItems = clientItems.filter((item) => {
@@ -253,6 +280,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
               : "";
   const saveDisabledFieldId = !identity ? "" : !selectedClient ? "client" : !selectedItem ? "item-search" : !movementDate ? "movement-date" : !quantity.trim() || invalidQuantity ? "quantity" : "";
   const canSave = Boolean(!saveDisabledReason && !saving);
+  const catalogPanelOpen = addClientOpen || addItemOpen;
 
   function chooseClient(clientId: string) {
     setSelectedClientId(clientId);
@@ -261,6 +289,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     setSaveError("");
     setSavedMessage("");
     setCatalogMessage("");
+    requestAnimationFrame(() => searchRef.current?.focus());
   }
 
   function adjustQuantity(amount: number) {
@@ -279,15 +308,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       setClientActionError("Setting up your account… Wait a moment, then try again."); setClientActionFieldId("new-client-name");
       return;
     }
-    const firstProductIssue = validateFirstProduct({ name: newItemName, unit: newItemUnit, reorderLevel: newItemReorderLevel });
-    if (firstProductIssue) {
-      if (firstProductIssue.field === "new-client-first-product-unit") setNewItemUnitError(firstProductIssue.message);
-      setClientActionError(firstProductIssue.message);
-      setClientActionFieldId(firstProductIssue.field);
-      return;
-    }
     if (!navigator.onLine) {
-      setClientActionError("Connect to the internet to save this business and its first product."); setClientActionFieldId("new-client-name");
+      setClientActionError("Connect to the internet to save this client."); setClientActionFieldId("new-client-name");
       return;
     }
     setAddingClient(true);
@@ -296,44 +318,34 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
     try {
       const activeSession = await requireActiveSession(supabase);
       if (activeSession.user.id !== identity.userId) throw new InvalidSessionError();
-      const firstProductName = newItemName.trim();
-      const firstProductUnit = newItemUnit.trim();
-      const firstProductReorderLevel = Number(newItemReorderLevel);
-      const firstProductCode = newItemSku.trim() || null;
-      const { data: createdData, error: createError } = await supabase.rpc("create_client_with_first_product", {
-        p_workspace_id: identity.workspaceId,
-        p_client_name: newClientName.trim(),
-        p_client_contact: newClientContact.trim(),
-        p_product_name: firstProductName,
-        p_product_sku: firstProductCode,
-        p_product_unit: firstProductUnit,
-        p_reorder_level: firstProductReorderLevel,
-      });
+      const { data: newClientData, error: createError } = await supabase.from("clients").insert({
+        workspace_id: identity.workspaceId,
+        name: newClientName.trim(),
+        contact: newClientContact.trim() || null,
+      }).select("id,workspace_id,name").single();
       if (createError) throw createError;
-      const { client: newClientData, item: firstProductData } = createdData as {
-        client: { id: string; workspace_id: string; name: string };
-        item: { id: string; workspace_id: string; client_id: string; name: string; sku: string | null; unit: string; reorder_level: number };
-      };
       const newClient: CachedClient = {
         id: newClientData.id,
         workspaceId: newClientData.workspace_id,
         name: newClientData.name,
       };
-      const firstProduct: CachedItem = { id: firstProductData.id, workspaceId: firstProductData.workspace_id, clientId: firstProductData.client_id, name: firstProductData.name, sku: firstProductData.sku, unit: firstProductData.unit, reorderLevel: Number(firstProductData.reorder_level), onHand: 0 };
       await inventoryDb.clients.put(newClient);
-      await inventoryDb.items.put(firstProduct);
       setClients((current) => [...current, newClient].sort((a, b) => a.name.localeCompare(b.name)));
-      setItems((current) => [...current, firstProduct].sort((a, b) => a.name.localeCompare(b.name)));
       setSelectedClientId(newClient.id);
-      setSelectedItemId(firstProduct.id);
-      setItemSearch(firstProduct.name);
+      setSelectedItemId("");
+      setItemSearch("");
       setNewClientName("");
       setNewClientContact("");
-      setNewItemName(""); setNewItemSku(""); setNewItemUnit(""); setNewItemReorderLevel("5"); setNewItemUnitError("");
+      setNewItemName("");
+      setNewItemSku("");
+      setNewItemUnit("");
+      setNewItemReorderLevel("5");
+      setNewItemUnitError("");
       setAddClientOpen(false);
+      setAddItemOpen(true);
       setClientActionError("");
       setClientActionFieldId(undefined);
-      setCatalogMessage(`${newClient.name} saved with ${firstProduct.name}.`);
+      setCatalogMessage("Client saved. Add a product to continue.");
       playActionFeedback();
     } catch (error) {
       if (redirectToSignIn(error)) {
@@ -477,7 +489,8 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       setNewItemReorderLevel("5");
       setAddItemOpen(false);
       setItemActionError("");
-      setCatalogMessage(`${newItem.name.trim()} saved for ${selectedClient.name}.`);
+      setCatalogMessage("Product added. Stock is 0 until you enter the quantity received below.");
+      requestAnimationFrame(() => quantityRef.current?.focus());
       playActionFeedback();
     } catch (error) {
       if (redirectToSignIn(error)) {
@@ -508,10 +521,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
       <form onSubmit={saveMovement} className="mt-6 rounded-2xl border border-border bg-white p-4 shadow-[0_2px_12px_rgba(30,64,175,0.05)] sm:p-7 lg:p-8">
         <div className="grid gap-5 md:grid-cols-2 md:gap-x-6 md:gap-y-6">
           <section>
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor="client" className="block text-sm font-semibold text-foreground">Client</label>
-              <button type="button" onClick={() => { setAddClientOpen((open) => !open); setClientActionError(""); setSaveError(""); }} className="inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 text-sm font-semibold text-primary transition hover:bg-surface focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-blue-100"><Plus size={16} /> Add client</button>
-            </div>
+            <div className="mb-2"><label htmlFor="client" className="block text-sm font-semibold text-foreground">Client</label></div>
             <div className="relative">
               <select id="client" value={selectedClientId} onChange={(event) => chooseClient(event.target.value)} required aria-invalid={saveDisabledFieldId === "client"} className={`h-13 w-full appearance-none rounded-xl border bg-white px-4 pr-11 text-base outline-none transition focus:border-primary focus:ring-4 focus:ring-blue-100 ${saveDisabledFieldId === "client" ? "border-primary ring-4 ring-blue-100" : "border-border"}`}>
                 <option value="" disabled>Select a client business</option>
@@ -519,48 +529,43 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
               </select>
               <ChevronDown size={18} className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-muted" />
             </div>
+            <button type="button" onClick={() => { setAddItemOpen(false); setAddClientOpen((open) => !open); setClientActionError(""); setSaveError(""); }} className="mt-1 inline-flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface"><Plus size={16} />Add client</button>
             {saveDisabledFieldId === "client" && <p className="mt-1.5 text-sm text-primary" role="status">{saveDisabledReason}</p>}
             {clients.length === 0 && !catalogError && <p className="mt-2 text-sm text-muted">No client businesses yet. Add the business whose products you want to track.</p>}
             {catalogMessage && <div className="mt-3"><ActionFeedback kind="success" message={catalogMessage} onDismiss={() => setCatalogMessage("")} /></div>}
-            {addClientOpen && <div className="mt-3 rounded-xl border border-border bg-slate-50 p-4">
-              <div className="mb-3"><p className="text-sm font-semibold text-foreground">Add a client business</p><p className="mt-0.5 text-xs text-muted">Add at least one product below; the business and product will be saved together.</p></div>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div><label htmlFor="new-client-name" className="mb-1.5 block text-xs font-semibold text-foreground">Business name</label><input id="new-client-name" autoFocus autoComplete="off" value={newClientName} onChange={(event) => { setNewClientName(event.target.value); setClientActionError(""); }} placeholder="e.g. Northstar Foods" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
-                <div><label htmlFor="new-client-contact" className="mb-1.5 block text-xs font-semibold text-foreground">Contact (optional)</label><input id="new-client-contact" autoComplete="off" type="tel" inputMode="numeric" pattern="[0-9]{0,11}" maxLength={11} value={newClientContact} onChange={(event) => { setNewClientContact(event.target.value.replace(/\D/g, "").slice(0, 11)); setClientActionError(""); }} placeholder="Phone number (up to 11 digits)" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
-              </div>
-              <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <div><label htmlFor="new-client-first-product-name" className="mb-1 block text-xs font-semibold">First product</label><input id="new-client-first-product-name" autoComplete="off" value={newItemName} onChange={(event) => setNewItemName(event.target.value)} placeholder="Product name" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-base" /></div>
-                <div><label htmlFor="new-client-first-product-code" className="mb-1 block text-xs font-semibold">Product code (optional)</label><input id="new-client-first-product-code" autoComplete="off" value={newItemSku} onChange={(event) => setNewItemSku(event.target.value)} placeholder="e.g. SKU-001" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-base" /></div>
-                <div><label htmlFor="new-client-first-product-unit" className="mb-1 block text-xs font-semibold">Unit</label><input id="new-client-first-product-unit" autoComplete="off" value={newItemUnit} maxLength={UNIT_LABEL_MAX_LENGTH} onChange={(event) => { setNewItemUnit(event.target.value); setNewItemUnitError(""); }} placeholder="e.g. pieces, bags, cartons" aria-invalid={Boolean(newItemUnitError)} aria-describedby="new-item-unit-hint new-item-unit-error" className="h-11 w-full rounded-lg border border-border bg-white px-3 text-base" />{newItemUnitError && <p id="new-item-unit-error" className="mt-1 text-sm text-error">{newItemUnitError}</p>}</div>
-                <div><label htmlFor="new-client-first-product-alert" className="mb-1 block text-xs font-semibold">Low-stock alert at</label><input id="new-client-first-product-alert" type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off" value={newItemReorderLevel} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setNewItemReorderLevel(next); }} className="h-11 w-full rounded-lg border border-border bg-white px-3 text-base" /></div>
+            {addClientOpen && <div className="fixed inset-x-0 bottom-0 z-40 max-h-[90dvh] overflow-y-auto rounded-t-2xl border border-border bg-white p-4 shadow-2xl sm:static sm:mt-3 sm:max-h-none sm:rounded-xl sm:bg-slate-50 sm:p-4 sm:shadow-none">
+              <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-300 sm:hidden" />
+              <div className="mb-4"><p className="text-sm font-semibold text-foreground">Add client</p><p className="mt-1 text-xs text-muted">Enter the business details, then add its product.</p></div>
+              <div className="space-y-4">
+                <div><label htmlFor="new-client-name" className="mb-1.5 block text-sm font-semibold text-foreground">Business name</label><input id="new-client-name" autoFocus autoComplete="off" value={newClientName} onChange={(event) => { setNewClientName(event.target.value); setClientActionError(""); }} placeholder="Business name" className="h-12 w-full min-w-0 rounded-lg border border-border bg-white px-3 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
+                <div><label htmlFor="new-client-contact" className="mb-1.5 block text-sm font-semibold text-foreground">Contact <span className="font-normal text-muted">optional</span></label><input id="new-client-contact" autoComplete="off" type="tel" inputMode="numeric" pattern="[0-9]{0,11}" maxLength={11} value={newClientContact} onChange={(event) => { setNewClientContact(event.target.value.replace(/\D/g, "").slice(0, 11)); setClientActionError(""); }} placeholder="Phone number, optional" className="h-12 w-full min-w-0 rounded-lg border border-border bg-white px-3 text-base outline-none focus:border-primary focus:ring-4 focus:ring-blue-100" /></div>
               </div>
               {clientActionError && <div className="mt-3"><ActionFeedback kind="error" message={clientActionError} details={clientActionDetail || undefined} fieldId={clientActionFieldId ?? "new-client-name"} onDismiss={() => { setClientActionError(""); setClientActionDetail(""); setClientActionFieldId(undefined); }} /></div>}
               <div className="mt-3 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-                <button type="button" onClick={() => setAddClientOpen(false)} className="min-h-11 rounded-lg px-4 text-sm font-medium text-muted hover:bg-white">Cancel</button>
-                <button type="button" onClick={() => void addNewClient()} disabled={addingClient} title={addingClient ? "Saving client…" : undefined} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-wait disabled:opacity-60">{addingClient && <LoaderCircle size={15} className="animate-spin" />}{addingClient ? "Saving client..." : "Save client"}</button>
+                <button type="button" onClick={() => setAddClientOpen(false)} className="min-h-12 rounded-lg px-4 text-sm font-medium text-muted hover:bg-white">Cancel</button>
+                <button type="button" onClick={() => void addNewClient()} disabled={addingClient} title={addingClient ? "Saving client…" : undefined} className="inline-flex min-h-12 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark disabled:cursor-wait disabled:opacity-60">{addingClient && <LoaderCircle size={15} className="animate-spin" />}{addingClient ? "Saving…" : "Save client"}</button>
               </div>
             </div>}
             </section>
 
           <section>
-            <div className="mb-2 flex items-center justify-between gap-3">
-              <label htmlFor="item-search" className="block text-sm font-semibold text-foreground">Item</label>
-              <button type="button" onClick={() => { setAddItemOpen((open) => !open); setItemActionError(""); setSaveError(""); }} disabled={!selectedClientId} title={!selectedClientId ? "Save or choose a client business first" : undefined} className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"><Plus size={16} /> Add product</button>
-            </div>
+            <div className="mb-2"><label htmlFor="item-search" className="block text-sm font-semibold text-foreground">Product</label></div>
             <div className="relative">
               <Search size={18} className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-muted" />
               <input ref={searchRef} id="item-search" type="search" autoComplete="off" value={itemSearch} onChange={(event) => { setItemSearch(event.target.value); setSelectedItemId(""); setSaveError(""); }} disabled={!selectedClientId} aria-invalid={saveDisabledFieldId === "item-search"} placeholder={selectedClient ? "Search product name or code" : "Add or choose a client business first"} className={`h-13 w-full rounded-xl border bg-white pl-11 pr-4 text-base outline-none transition placeholder:text-slate-400 focus:border-primary focus:ring-4 focus:ring-blue-100 disabled:bg-slate-50 ${saveDisabledFieldId === "item-search" ? "border-primary ring-4 ring-blue-100" : "border-border"}`} />
             </div>
+            <button type="button" onClick={() => { setAddClientOpen(false); setAddItemOpen((open) => !open); setItemActionError(""); setSaveError(""); }} disabled={!selectedClientId} title={!selectedClientId ? "Save or choose a client business first" : undefined} className="mt-1 inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-lg px-2 text-sm font-semibold text-primary hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"><Plus size={16} />Add product</button>
             {saveDisabledFieldId === "item-search" && <p className="mt-1.5 text-sm text-primary" role="status">{saveDisabledReason}</p>}
             {selectedClientId && !selectedItem && <div className="mt-2 max-h-52 overflow-y-auto rounded-xl border border-border bg-white">
-              {matchingItems.length ? matchingItems.map((item) => <button key={item.id} type="button" onClick={() => { setSelectedItemId(item.id); setItemSearch(item.name); setSaveError(""); }} className="flex min-h-12 w-full items-center justify-between gap-3 border-b border-border px-4 text-left last:border-b-0 hover:bg-surface"><span className="min-w-0"><span className="block truncate text-sm font-medium text-foreground">{item.name}</span><span className="block text-xs text-muted">{item.sku ? `${item.sku} · ${item.unit}` : item.unit}</span></span><span className="shrink-0 text-xs text-muted">{formatQty(item.onHand)} on hand</span></button>) : <div className="px-4 py-3"><p className="text-sm font-medium text-foreground">{clientItems.length === 0 ? `No products for ${selectedClient?.name} yet.` : "No products match your search."}</p><p className="mt-1 text-xs text-muted">{clientItems.length === 0 ? "Use “Add product” to create the first one." : "Try a different product name or code."}</p></div>}
+              {matchingItems.length ? matchingItems.map((item) => <button key={item.id} type="button" onClick={() => { setSelectedItemId(item.id); setItemSearch(item.name); setSaveError(""); requestAnimationFrame(() => quantityRef.current?.focus()); }} className="flex min-h-12 w-full items-center justify-between gap-3 border-b border-border px-4 text-left last:border-b-0 hover:bg-surface"><span className="min-w-0"><span className="block truncate text-sm font-medium text-foreground">{item.name}</span><span className="block text-xs text-muted">{item.sku ? `${item.sku} · ${item.unit}` : item.unit}</span></span><span className="shrink-0 text-xs text-muted">{formatQty(item.onHand)} on hand</span></button>) : <div className="px-4 py-3"><p className="text-sm font-medium text-foreground">{clientItems.length === 0 ? `No products for ${selectedClient?.name} yet.` : "No products match your search."}</p><p className="mt-1 text-xs text-muted">{clientItems.length === 0 ? "Use “Add product” to create the first one." : "Try a different product name or code."}</p></div>}
             </div>}
 
-            {addItemOpen && selectedClient && <div className="mt-3 rounded-xl border border-border bg-slate-50 p-4">
+            {addItemOpen && selectedClient && <div className="fixed inset-x-0 bottom-0 z-40 max-h-[90dvh] overflow-y-auto rounded-t-2xl border border-border bg-white p-4 shadow-2xl sm:static sm:mt-3 sm:max-h-none sm:rounded-xl sm:bg-slate-50 sm:p-4 sm:shadow-none">
+              <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-slate-300 sm:hidden" />
               <div className="mb-3"><p className="text-sm font-semibold text-foreground">Add product for {selectedClient.name}</p><p className="mt-0.5 text-xs text-muted">Products are tracked separately for each client business.</p></div>
-              <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+              <div className="space-y-4">
                 <div className="min-w-0"><label htmlFor="new-item-name" className="mb-1.5 block text-sm font-semibold">Product name</label><input id="new-item-name" autoFocus autoComplete="off" value={newItemName} onChange={(event) => { setNewItemName(event.target.value); setItemActionError(""); }} placeholder="Product name" className="h-12 w-full min-w-0 rounded-lg border border-border px-3 text-base outline-none focus:border-primary" /><p className="mt-1 text-xs text-muted">Use the name your team recognizes.</p></div>
-                <div className="min-w-0"><label htmlFor="new-item-unit" className="mb-1.5 block text-sm font-semibold">Unit</label><div className="mb-2 flex flex-wrap gap-2">{["pieces", "bags", "cartons", "rolls"].map((unit) => <button key={unit} type="button" onClick={() => { setNewItemUnit(unit); setNewItemUnitError(""); }} className={`min-h-12 rounded-lg border px-3 text-sm font-medium ${newItemUnit === unit ? "border-primary bg-blue-50 text-primary" : "border-border bg-white text-slate-700"}`}>{unit}</button>)}</div><input id="new-item-unit" autoComplete="off" value={newItemUnit} maxLength={UNIT_LABEL_MAX_LENGTH} onChange={(event) => { setNewItemUnit(event.target.value); setNewItemUnitError(""); setItemActionError(""); }} placeholder="e.g. pieces, bags, cartons" aria-invalid={Boolean(newItemUnitError)} aria-describedby="new-item-unit-hint new-item-unit-error" className="h-12 w-full min-w-0 rounded-lg border border-border px-3 text-base outline-none focus:border-primary" /><p id="new-item-unit-hint" className="mt-1 text-xs text-muted">The label for counting this product.</p>{newItemUnitError && <p id="new-item-unit-error" role="alert" className="mt-1 text-sm text-error">{newItemUnitError}</p>}</div>
+                <div className="min-w-0"><label htmlFor="new-item-unit" className="mb-1.5 block text-sm font-semibold">Unit</label><div className="mb-2 flex flex-wrap gap-2">{["pieces", "bags", "cartons", "rolls"].map((unit) => <button key={unit} type="button" onClick={() => { setNewItemUnit(unit); setNewItemUnitError(""); }} className={`min-h-12 rounded-lg border px-3 text-sm font-medium ${newItemUnit === unit ? "border-primary bg-blue-50 text-primary" : "border-border bg-white text-slate-700"}`}>{unit}</button>)}</div><input id="new-item-unit" autoComplete="off" value={newItemUnit} maxLength={UNIT_LABEL_MAX_LENGTH} onChange={(event) => { setNewItemUnit(event.target.value); setNewItemUnitError(""); setItemActionError(""); }} placeholder="Or type a unit" aria-invalid={Boolean(newItemUnitError)} aria-describedby="new-item-unit-hint new-item-unit-error" className="h-12 w-full min-w-0 rounded-lg border border-border px-3 text-base outline-none focus:border-primary" /><p id="new-item-unit-hint" className="mt-1 text-xs text-muted">The label for counting this product.</p>{newItemUnitError && <p id="new-item-unit-error" role="alert" className="mt-1 text-sm text-error">{newItemUnitError}</p>}</div>
                 <div className="min-w-0"><label htmlFor="new-item-reorder-level" className="mb-1.5 block text-sm font-semibold text-foreground">Low-stock alert</label><div className="grid grid-cols-[48px_minmax(0,1fr)_48px] gap-2"><button type="button" aria-label="Decrease low-stock alert" onClick={() => setNewItemReorderLevel(String(Math.max(0, Number(newItemReorderLevel || 0) - 1)))} className="min-h-12 rounded-lg border border-border"><Minus size={18} className="mx-auto" /></button><input id="new-item-reorder-level" type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off" value={newItemReorderLevel} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setNewItemReorderLevel(next); setItemActionError(""); }} className="h-12 w-full min-w-0 rounded-lg border border-border px-3 text-center text-base" /><button type="button" aria-label="Increase low-stock alert" onClick={() => setNewItemReorderLevel(String(Number(newItemReorderLevel || 0) + 1))} className="min-h-12 rounded-lg border border-border"><Plus size={18} className="mx-auto" /></button></div><p className="mt-1 text-xs text-muted">Alert when on hand reaches this amount.</p></div>
                 <details className="min-w-0 sm:col-span-2"><summary className="flex min-h-12 cursor-pointer items-center text-sm font-semibold text-primary">More options</summary><div className="mt-2"><label htmlFor="new-item-code" className="mb-1.5 block text-sm font-semibold">Product code (optional)</label><input id="new-item-code" autoComplete="off" value={newItemSku} onChange={(event) => { setNewItemSku(event.target.value); setItemActionError(""); }} placeholder="e.g. SKU-001" aria-describedby="new-item-code-hint" className="h-12 w-full min-w-0 rounded-lg border border-border px-3 text-base outline-none focus:border-primary" /><p id="new-item-code-hint" className="mt-1 text-xs text-muted">A code you use to identify this product.</p></div></details>
               </div>
@@ -574,25 +579,26 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
             <p className="shrink-0 text-lg font-semibold text-primary-dark">{formatQty(onHand)} <span className="text-xs font-medium text-muted">{selectedItem.unit}</span></p>
           </section>}
 
-          <section className="md:col-span-2">
+          <section aria-disabled={catalogPanelOpen} className={`md:col-span-2 ${catalogPanelOpen ? "opacity-40" : ""}`}>
+            {catalogPanelOpen && <p className="mb-2 text-sm font-medium text-muted">Finish saving or cancel the product form before entering received stock.</p>}
             <label htmlFor="quantity" className="mb-2 block text-sm font-semibold text-foreground">{type === "in" ? "Quantity received" : "Quantity going out"}</label>
             <div className="grid max-w-3xl grid-cols-[44px_minmax(0,1fr)_44px] items-center gap-2 sm:grid-cols-[52px_minmax(0,1fr)_52px] sm:gap-3">
-              <button type="button" aria-label="Decrease quantity by one" onClick={() => adjustQuantity(-1)} disabled={!quantity || Number(quantity) <= 0 || saving} className="flex h-12 items-center justify-center rounded-xl border border-border text-foreground transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-40 sm:h-[58px]"><Minus size={19} /></button>
+              <button type="button" aria-label="Decrease quantity by one" onClick={() => adjustQuantity(-1)} disabled={catalogPanelOpen || !quantity || Number(quantity) <= 0 || saving} className="flex h-12 items-center justify-center rounded-xl border border-border text-foreground transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-40 sm:h-[58px]"><Minus size={19} /></button>
               <div className="relative">
-                <input id="quantity" type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off" value={quantity} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setQuantity(next); setSaveError(""); setSavedMessage(""); }} placeholder="0" aria-invalid={invalidQuantity} className={`h-12 w-full rounded-xl border bg-blue-50 px-4 pr-20 text-center text-2xl font-bold text-primary-dark outline-none transition focus:ring-4 focus:ring-blue-100 sm:h-[58px] ${invalidQuantity ? "border-error ring-4 ring-red-100" : "border-primary"}`} />
+                <input ref={quantityRef} id="quantity" type="text" inputMode="numeric" pattern="[0-9]*" autoComplete="off" value={quantity} disabled={catalogPanelOpen} onChange={(event) => { const next = event.target.value; if (next === "" || /^\d+$/.test(next)) setQuantity(next); setSaveError(""); setSavedMessage(""); }} placeholder="0" aria-invalid={invalidQuantity} className={`h-12 w-full rounded-xl border bg-blue-50 px-4 pr-20 text-center text-2xl font-bold text-primary-dark outline-none transition focus:ring-4 focus:ring-blue-100 disabled:cursor-not-allowed sm:h-[58px] ${invalidQuantity ? "border-error ring-4 ring-red-100" : "border-primary"}`} />
                 {selectedItem && <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted">{selectedItem.unit}</span>}
               </div>
-              <button type="button" aria-label="Increase quantity by one" onClick={() => adjustQuantity(1)} disabled={saving} className="flex h-12 items-center justify-center rounded-xl border border-border text-foreground transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-40 sm:h-[58px]"><Plus size={19} /></button>
+              <button type="button" aria-label="Increase quantity by one" onClick={() => adjustQuantity(1)} disabled={catalogPanelOpen || saving} className="flex h-12 items-center justify-center rounded-xl border border-border text-foreground transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-40 sm:h-[58px]"><Plus size={19} /></button>
             </div>
             {exceedsStock && <p role="alert" className="mt-2 flex items-start gap-2 text-sm font-medium text-error"><AlertCircle size={17} className="mt-0.5 shrink-0" />Only {formatQty(onHand)} {selectedItem?.unit} on hand. Reduce the quantity to continue.</p>}
             {invalidQuantity && !exceedsStock && <p className="mt-2 text-sm text-error">Enter a whole number greater than zero.</p>}
             {saveDisabledFieldId === "quantity" && !invalidQuantity && <p className="mt-2 text-sm text-primary" role="status">{saveDisabledReason}</p>}
           </section>
 
-          <section className="grid gap-4 sm:grid-cols-2 md:col-span-2">
+          <section aria-disabled={catalogPanelOpen} className={`grid gap-4 sm:grid-cols-2 md:col-span-2 ${catalogPanelOpen ? "opacity-40" : ""}`}>
             <div>
               <label htmlFor="movement-date" className="mb-2 block text-sm font-semibold text-foreground">Movement date</label>
-              <input id="movement-date" type="date" autoComplete="off" value={movementDate} onChange={(event) => setMovementDate(event.target.value)} aria-invalid={saveDisabledFieldId === "movement-date"} className={`h-12 w-full rounded-xl border px-4 text-base outline-none transition focus:border-primary focus:ring-4 focus:ring-blue-100 ${saveDisabledFieldId === "movement-date" ? "border-primary ring-4 ring-blue-100" : "border-border"}`} />
+              <input id="movement-date" type="date" autoComplete="off" value={movementDate} disabled={catalogPanelOpen} onChange={(event) => setMovementDate(event.target.value)} aria-invalid={saveDisabledFieldId === "movement-date"} className={`h-12 w-full rounded-xl border px-4 text-base outline-none transition focus:border-primary focus:ring-4 focus:ring-blue-100 disabled:cursor-not-allowed ${saveDisabledFieldId === "movement-date" ? "border-primary ring-4 ring-blue-100" : "border-border"}`} />
               <p className="mt-1.5 text-xs text-muted">Defaults to today. Choose an earlier date for late entries.</p>
               {saveDisabledFieldId === "movement-date" && <p className="mt-1.5 text-sm text-primary" role="status">{saveDisabledReason}</p>}
             </div>
@@ -605,7 +611,7 @@ export function RecordForm({ fixedType = "in" }: { fixedType?: "in" }) {
 
         {catalogError && clients.length > 0 && <p className="mt-3 text-xs text-muted">Using saved data on this phone. {catalogError}</p>}
         <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-end">
-          <button type="submit" disabled={!canSave} title={saveDisabledReason || undefined} className="flex min-h-[58px] w-full items-center justify-center gap-2 rounded-xl bg-primary px-5 text-base font-semibold text-white shadow-sm transition hover:bg-primary-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:bg-slate-300 sm:w-auto sm:min-w-72">
+          <button type="submit" disabled={!canSave || catalogPanelOpen} title={catalogPanelOpen ? "Finish or cancel the product form first" : saveDisabledReason || undefined} className={`flex min-h-[58px] w-full items-center justify-center gap-2 rounded-xl bg-primary px-5 text-base font-semibold text-white shadow-sm transition hover:bg-primary-dark focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:bg-slate-300 sm:w-auto sm:min-w-72 ${catalogPanelOpen ? "opacity-40" : ""}`}>
             {saving ? <LoaderCircle size={19} className="animate-spin" /> : <Check size={19} />}
             {saving ? "Saving…" : "Save receipt"}
           </button>

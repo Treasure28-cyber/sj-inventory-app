@@ -35,6 +35,18 @@ select public.record_dispatch_settlement(
   'd6666666-6666-4666-8666-666666666666', 'dccccccc-cccc-4ccc-8ccc-ccccccccccc1', 1, 4,
   'deeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', 'deeeeeee-eeee-4eee-8eee-eeeeeeeeeee2', now(), null, null
 );
+-- Exact duplicate retry is idempotent before checking remaining quantity.
+select public.record_dispatch_settlement(
+  'd6666666-6666-4666-8666-666666666666', 'dccccccc-cccc-4ccc-8ccc-ccccccccccc1', 1, 4,
+  'deeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', 'deeeeeee-eeee-4eee-8eee-eeeeeeeeeee2', now(), null, null
+);
+do $$ begin
+  if (select count(*) from public.movements where id = 'deeeeeee-eeee-4eee-8eee-eeeeeeeeeee1') <> 1
+     or (select count(*) from public.dispatch_delivery_events where id = 'deeeeeee-eeee-4eee-8eee-eeeeeeeeeee2') <> 1 then
+    raise exception 'Duplicate settlement retry created duplicate ledger rows';
+  end if;
+  raise notice 'PASS: exact settlement retry is idempotent';
+end $$;
 
 -- A settlement correction is append-only and requires a reason.
 do $$ begin
@@ -82,7 +94,7 @@ do $$
 declare privilege_table text;
 begin
   foreach privilege_table in array array[
-    'public.dispatch_delivery_events', 'public.movements', 'public.dispatch_runs', 'public.dispatch_run_lines'
+    'public.dispatch_delivery_events', 'public.dispatch_line_balances', 'public.movements', 'public.dispatch_runs', 'public.dispatch_run_lines'
   ] loop
     if has_table_privilege('authenticated', privilege_table, 'UPDATE') then
       raise exception 'UPDATE must be revoked on %', privilege_table;
@@ -94,6 +106,32 @@ begin
     raise exception 'Settlement did not atomically create its Return and delivery records';
   end if;
   raise notice 'PASS: settlement records the Return movement and delivery event';
+end $$;
+
+do $$ begin
+  if not (select reloptions @> array['security_invoker=true'] from pg_class where oid = 'public.dispatch_line_balances'::regclass) then
+    raise exception 'dispatch_line_balances must use security_invoker';
+  end if;
+  if exists (select 1 from public.dispatch_line_balances where workspace_id <> 'd6666666-6666-4666-8666-666666666666') then
+    raise exception 'dispatch_line_balances exposed a different workspace';
+  end if;
+  raise notice 'PASS: balance view is security invoker and workspace scoped';
+end $$;
+
+-- Supplied Close Day regression: Out 2, linked Return 2, zero close event.
+insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, run_id)
+values ('5b96af40-d16d-4dfe-b7e2-c619a31c236c', 'd6666666-6666-4666-8666-666666666666', 'd8888888-8888-4888-8888-888888888888', 'd5555555-5555-4555-8555-555555555555', 'out', 2, 'daaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'dbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1');
+insert into public.dispatch_run_lines (id, workspace_id, run_id, movement_id)
+values ('030711d6-0ccc-4c44-835d-18e2450ad3b2', 'd6666666-6666-4666-8666-666666666666', 'dbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1', '5b96af40-d16d-4dfe-b7e2-c619a31c236c');
+insert into public.movements (id, workspace_id, item_id, user_id, type, qty, rider_id, run_id, source_movement_id, created_at, device_time)
+values ('ec30e788-a4c0-4e1d-9c21-aa301d842dd7', 'd6666666-6666-4666-8666-666666666666', 'd8888888-8888-4888-8888-888888888888', 'd5555555-5555-4555-8555-555555555555', 'return', 2, 'daaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', 'dbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1', '5b96af40-d16d-4dfe-b7e2-c619a31c236c', '2026-12-09 22:45:05+00', '2026-12-09 22:45:05+00');
+insert into public.dispatch_delivery_events (id, workspace_id, dispatch_line_id, qty_delta, event_type, created_at, device_time)
+values ('ef30e788-a4c0-4e1d-9c21-aa301d842dd7', 'd6666666-6666-4666-8666-666666666666', '030711d6-0ccc-4c44-835d-18e2450ad3b2', 0, 'close', '2026-12-09 22:45:10+00', '2026-12-09 22:45:05+00');
+do $$ begin
+  if not exists (select 1 from public.dispatch_line_balances where dispatch_line_id = '030711d6-0ccc-4c44-835d-18e2450ad3b2' and returned = 2 and remaining = 0) then
+    raise exception 'Supplied fully returned line did not resolve to zero remaining';
+  end if;
+  raise notice 'PASS: supplied Close Day line is settled';
 end $$;
 
 rollback;

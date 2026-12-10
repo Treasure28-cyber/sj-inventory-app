@@ -8,8 +8,8 @@ import { ActionFeedback } from "@/components/action-feedback";
 import { inventoryDb } from "@/lib/inventory-db";
 import { formatErrorDetails } from "@/lib/error-details";
 import { redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
-
-const exportTables = ["workspaces", "members", "clients", "items", "movements", "riders", "dispatch_runs", "dispatch_run_lines"] as const;
+import { fetchAllPages } from "@/lib/supabase-pagination";
+import { exportColumns, exportTables } from "@/lib/data-export-schema";
 
 export function ExportAllData() {
   const supabase = useMemo(() => createClient(), []);
@@ -22,11 +22,10 @@ export function ExportAllData() {
     setBusy(true); setError(""); setDetail(""); setMessage("");
     try {
       await requireActiveSession(supabase);
-      const tables = await Promise.all(exportTables.map(async (table) => {
-        const { data, error: queryError } = await supabase.from(table).select("*");
-        if (queryError) throw new Error(`${table}: ${queryError.message}`);
-        return [table, data ?? []] as const;
-      }));
+      const tables = await Promise.all(exportTables.map(async (table) => [
+        table,
+        await fetchAllPages(supabase.from(table).select(exportColumns[table]).order(table === "members" ? "user_id" : "id")),
+      ] as const));
       const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), data: Object.fromEntries(tables) }, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a"); link.href = url; link.download = `sj-inventory-export-${new Date().toISOString().slice(0, 10)}.json`;

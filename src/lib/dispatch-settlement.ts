@@ -29,8 +29,8 @@ export function settlementForLine(
   const cancelled = cancelledForOut(out, movements);
   const delivered = deliveries.filter((event) => event.dispatchLineId === lineId)
     .reduce((sum, event) => sum + event.qtyDelta, 0);
-  const remaining = Math.max(0, out.qty - returned - cancelled - delivered);
-  return { returned, cancelled, delivered, remaining, settled: remaining === 0 };
+  const remaining = out.qty - returned - cancelled - delivered;
+  return { returned, cancelled, delivered, remaining: Math.max(0, remaining), settled: remaining <= 0 };
 }
 
 export function totalUnsettled(movements: SettlementMovement[], lines: Array<{ id: string; movementId: string }>, deliveries: DeliveryEvent[]) {

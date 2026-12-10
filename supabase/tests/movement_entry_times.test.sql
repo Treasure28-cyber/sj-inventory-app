@@ -143,6 +143,24 @@ begin
   end loop;
   raise notice 'PASS: authenticated has only SELECT/INSERT and anon has no access on all append-only tables';
 
+  if has_table_privilege('anon', 'public.members', 'SELECT')
+     or has_table_privilege('anon', 'public.members', 'INSERT')
+     or has_table_privilege('anon', 'public.members', 'UPDATE')
+     or has_table_privilege('anon', 'public.members', 'DELETE')
+     or has_table_privilege('anon', 'public.members', 'TRUNCATE')
+     or has_table_privilege('anon', 'public.members', 'TRIGGER')
+     or has_table_privilege('anon', 'public.members', 'REFERENCES')
+     or has_table_privilege('anon', 'public.members', 'MAINTAIN') then
+    raise exception 'Anon must have no privileges on public.members';
+  end if;
+  if has_table_privilege('authenticated', 'public.members', 'TRUNCATE')
+     or has_table_privilege('authenticated', 'public.members', 'TRIGGER')
+     or has_table_privilege('authenticated', 'public.members', 'REFERENCES')
+     or has_table_privilege('authenticated', 'public.members', 'MAINTAIN') then
+    raise exception 'Authenticated retains forbidden privileges on public.members';
+  end if;
+  raise notice 'PASS: member table has no anon access and no forbidden authenticated privileges';
+
   if has_table_privilege('authenticated', 'public.movements', 'UPDATE')
      or has_table_privilege('authenticated', 'public.dispatch_runs', 'UPDATE')
      or has_table_privilege('authenticated', 'public.dispatch_run_lines', 'UPDATE') then

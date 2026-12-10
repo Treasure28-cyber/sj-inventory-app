@@ -94,4 +94,26 @@ describe("movement sync retries", () => {
     expect(result.errors[0]).toContain("qty: server 8, phone 9");
     expect(db.movement?.syncStatus).toBe("failed");
   });
+
+  it("marks a permanently rejected queued entry so it is not retried and can be discarded", async () => {
+    const client = {
+      from() {
+        return { insert: () => ({ then: (resolve: (value: unknown) => void) => resolve({ error: { code: "23514", message: "Return exceeds remaining quantity" } }) }) };
+      },
+    };
+    const result = await syncPendingMovements(client as never, { workspaceId: "workspace-a", userId: "user-a" }, () => {}, localDb as never);
+    expect(result).toMatchObject({ failed: 1, permanentFailures: 1 });
+    expect(db.movement).toMatchObject({ syncStatus: "failed", includedInBase: true });
+  });
+
+  it("recognizes a database error code wrapped in a cause", async () => {
+    const client = {
+      from() {
+        return { insert: () => ({ then: (_resolve: (value: unknown) => void, reject: (reason: unknown) => void) => reject(new Error("upload failed", { cause: { code: "23514", message: "Return exceeds remaining quantity" } })) }) };
+      },
+    };
+    const result = await syncPendingMovements(client as never, { workspaceId: "workspace-a", userId: "user-a" }, () => {}, localDb as never);
+    expect(result.permanentFailures).toBe(1);
+    expect(db.movement?.includedInBase).toBe(true);
+  });
 });

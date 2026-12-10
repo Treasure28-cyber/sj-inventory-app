@@ -8,7 +8,7 @@
   --primary-pressed: #1e3a8a;
   --border: #dbeafe;
   --text: #0f172a;
-  --muted: #64748b;
+  --muted: #475569;
   --warning: #d97706;
   --error: #dc2626;
 }
@@ -52,7 +52,6 @@ form,
 section,
 article {
   min-width: 0;
-  max-width: 100%;
 }
 
 input[type="date"] {
