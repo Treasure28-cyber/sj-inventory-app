@@ -4,6 +4,11 @@ WITH target AS (
 ),
 expected_triggers(table_name, trigger_name) AS (
   VALUES
+    ('movements', 'movements_validate_before_insert'),
+    ('movements', 'movements_require_rider_before_insert'),
+    ('movements', 'movements_validate_return_before_insert'),
+    ('movements', 'movements_validate_cancellation_before_insert'),
+    ('movements', 'movements_validate_return_reversal_before_insert'),
     ('movements', 'movements_reject_update'),
     ('movements', 'movements_reject_delete'),
     ('dispatch_delivery_events', 'dispatch_delivery_event_validate_before_insert')
