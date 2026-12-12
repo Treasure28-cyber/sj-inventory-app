@@ -1,5 +1,6 @@
-const CACHE_NAME = "sj-inventory-shell-v3";
-const SHELL_FILES = ["/offline.html", "/manifest.webmanifest", "/icons/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png"];
+const CACHE_NAME = "sj-inventory-shell-v4";
+const SHELL_FILES = ["/offline.html", "/manifest.webmanifest?v=2", "/brand/icon-192.png?v=2", "/brand/icon-512.png?v=2"];
+const SHELL_PATHS = new Set(SHELL_FILES.map((file) => new URL(file, self.location.origin).pathname));
 
 self.addEventListener("message", (event) => {
   if (event.data?.type === "SKIP_WAITING") event.waitUntil(self.skipWaiting());
@@ -30,7 +31,7 @@ self.addEventListener("fetch", (event) => {
 
   // Next.js chunk URLs can be reused during development. Let the browser and
   // Next manage those assets so a service worker cannot serve stale bundles.
-  if (url.pathname.startsWith("/icons/") || SHELL_FILES.includes(url.pathname)) {
+  if (url.pathname.startsWith("/brand/") || SHELL_PATHS.has(url.pathname)) {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_NAME);
       const cached = await cache.match(request);

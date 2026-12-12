@@ -1,9 +1,11 @@
-import { Document, Page, StyleSheet, Text, View } from "@react-pdf/renderer";
+import { Document, Image as PdfImage, Page, StyleSheet, Text, View } from "@react-pdf/renderer";
 import type { ExportColumn, ExportGroup } from "@/lib/export-types";
 
 const styles = StyleSheet.create({
   page: { paddingTop: 34, paddingBottom: 38, paddingHorizontal: 34, backgroundColor: "#FFFFFF", color: "#0F172A", fontFamily: "Helvetica" },
-  title: { color: "#1E40AF", fontSize: 19, fontWeight: 700, marginBottom: 5 },
+  titleRow: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 5 },
+  logo: { width: 32, height: 21, objectFit: "contain" },
+  title: { color: "#1E40AF", fontSize: 19, fontWeight: 700 },
   subtitle: { color: "#64748B", fontSize: 9, marginBottom: 20 },
   client: { backgroundColor: "#EFF6FF", color: "#1E40AF", fontSize: 11, fontWeight: 700, paddingVertical: 7, paddingHorizontal: 8, marginTop: 13, marginBottom: 0 },
   table: { borderWidth: 1, borderColor: "#DBEAFE", borderTopWidth: 0 },
@@ -35,7 +37,7 @@ export function ExportPdfDocument({
   const widths = columns.map((column) => column.width ?? 100 / columns.length);
   return <Document title={title} author="SJ Inventory">
     <Page size="A4" style={styles.page} wrap>
-      <Text style={styles.title}>{title}</Text>
+      <View style={styles.titleRow}><PdfImage src="/brand/sj-logo-240.png?v=2" style={styles.logo} /><Text style={styles.title}>{title}</Text></View>
       <Text style={styles.subtitle}>{subtitle}</Text>
       {groups.length ? groups.map((group) => <View key={group.name}>
         <Text style={styles.client}>{group.name}</Text>

@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { Boxes, Eye, EyeOff, LoaderCircle } from "lucide-react";
+import Image from "next/image";
+import { Eye, EyeOff, LoaderCircle } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 
 export default function LoginPage() {
@@ -49,8 +50,7 @@ export default function LoginPage() {
     <main className="flex min-h-screen items-center justify-center bg-[#f8fbff] px-4 py-10">
       <section className="w-full max-w-md rounded-3xl border border-border bg-white p-7 shadow-[0_12px_45px_rgba(30,64,175,0.08)] sm:p-9">
         <div className="flex flex-col items-center text-center">
-          <div className="flex size-12 items-center justify-center rounded-2xl bg-primary text-white"><Boxes size={25} /></div>
-          <p className="mt-4 text-sm font-semibold text-primary">SJ Inventory</p>
+          <Image src="/brand/sj-logo-480.png?v=2" width={120} height={79} alt="SJ Logistics" priority unoptimized className="h-[79px] w-[120px] object-contain" />
         </div>
         <div className="text-center">
           <h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground">Welcome back</h1>

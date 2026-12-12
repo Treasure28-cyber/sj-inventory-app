@@ -4,15 +4,11 @@ Owner handover quick start: [docs/OWNER_QUICK_START.md](docs/OWNER_QUICK_START.m
 
 ## Owner handover security note — 8 December 2026
 
-A read-only production audit found an unscoped owner check in the `public.members` insert and update policies: the inner `m.workspace_id` is compared to itself because the outer column is unqualified. This can let an owner in one workspace add or alter membership rows in another workspace. Do not apply a corrective migration from this note; the owner must review and explicitly approve any production change. The audit also found unnecessary `TRUNCATE`, `TRIGGER`, `REFERENCES`, and `MAINTAIN` ACLs for `anon` and/or `authenticated` on public objects. RLS is enabled for all nine public tables, but it does not protect `TRUNCATE`.
+The `public.members` workspace-scoped policies were corrected in `supabase/migrations/20261208000100_harden_workspace_members_and_public_grants.sql` and tested by `supabase/tests/member_workspace_isolation.test.sql`. The test exercises first-owner setup, owner staff membership changes, and cross-workspace isolation. Check migration history for the environment you are operating; this repository records the tested migration but cannot prove every deployment has applied it. The same migration revokes excess API-role table privileges and resets default privileges.
 
 The production export bucket is private. The prepared test-business cleanup procedure is [scripts/cleanup-test-business.ps1](scripts/cleanup-test-business.ps1); it has not been run. It requires a workspace UUID, pauses device writes, makes a consistent client-side CSV backup, checks for the owner membership, and performs deletions in a transaction only when explicitly invoked with `-Apply`.
 
 This guide explains how to sign in, set up a client’s products, record stock changes, and understand what each page is for. The receiving, dispatch, rider, whole-number quantity, and unit-label migrations are live in production.
-
-### Prepared security migration — do not apply until approved
-
-The prepared corrective migration is `supabase/migrations/20261208000100_harden_workspace_members_and_public_grants.sql`. Run it after all migrations through `20261207000300_close_day_settlements.sql` have been applied. Its rollback-safe SQL regression test is `supabase/tests/member_workspace_isolation.test.sql`; run it after the migration and before any deployment. Existing SQL tests are `create_client_with_first_product.test.sql`, `movement_entry_times.test.sql`, and `dispatch_settlement.test.sql`; run all four, in that order, against the local Supabase database. Do not apply the migration to production until the owner confirms approval.
 
 ## What SJ Inventory is for
 

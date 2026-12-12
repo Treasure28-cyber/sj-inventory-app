@@ -9,8 +9,8 @@ This file records product, workflow, and database decisions for SJ Inventory. Up
 ## Decisions to date
 
 - Owner handover quick-start instructions live in `docs/OWNER_QUICK_START.md`; keep them aligned with `USER_WORKFLOW.md`.
-- Security audit on 2026-12-08 is read-only. It found production `public.members` insert/update RLS policy checks where `m.workspace_id = m.workspace_id`, an unscoped owner check. A corrective migration requires explicit owner review and must not be applied to production without approval.
-- The live public tables have RLS enabled, but the audit found extra `TRUNCATE`, `TRIGGER`, `REFERENCES`, and `MAINTAIN` grants to API roles on some objects. Revoke unnecessary grants and fix default privileges in a reviewed migration before handover; no grant changes have been applied.
+- The `public.members` workspace-scoped policies were corrected in migration `20261208000100_harden_workspace_members_and_public_grants.sql` and validated by `supabase/tests/member_workspace_isolation.test.sql`. Do not describe this policy issue as unresolved.
+- The 2026-12-08 hardening migration also revoked excess API-role table privileges and reset default privileges. The local SQL test covers member isolation and policy behavior; confirm migration state separately for any deployed environment.
 - The `movement-exports` storage bucket is private. `Content-Security-Policy` still needs a nonce-aware implementation and browser testing; do not add a weak policy that permits arbitrary inline scripts.
 - `scripts/cleanup-test-business.ps1` and its SQL transaction are prepared as an explicit, unrun operator procedure. It requires a workspace UUID, paused device writes, a consistent CSV backup, owner/workspace checks, and a transaction. Do not run it without the owner’s approval.
 
@@ -21,7 +21,7 @@ This file records product, workflow, and database decisions for SJ Inventory. Up
 - Home links directly to Dispatch; Stock links directly to Receive goods.
 - Riders are added, renamed, deactivated, and reactivated only in Settings.
 - The amount is typed on each dispatch line; it is not a price stored on a product.
-- A new client is saved separately from its products; it can exist temporarily without a product while setup continues.
+- A new client and its first product are saved atomically through `create_client_with_first_product`; a failed product insert leaves neither record.
 - Movements are never edited or deleted. Correct a movement by adding a signed adjustment with a reason.
 - A positive adjustment linked to a rider Out also reduces that Out’s outstanding quantity, preventing a later Return from counting the same stock twice. For goods that never left, use the dedicated reasoned, insert-only “Goods never left” cancellation linked to the source Out.
 - Daily reports show Returned and Adjusted quantities so each closing balance reconciles to its opening balance and movements.

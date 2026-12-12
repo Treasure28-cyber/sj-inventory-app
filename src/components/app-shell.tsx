@@ -1,4 +1,5 @@
 import Link from "next/link";
+import Image from "next/image";
 import { DispatchPage } from "@/components/dispatch-page";
 import { ReceivePage } from "@/components/receive-page";
 import { WorkspacePage } from "@/components/workspace-page";
@@ -27,9 +28,9 @@ function NavLinks({ section, mobile = false, labels }: { section: string; mobile
 export function AppShell({ section = "Home" }: { section?: string }) {
   return <div className="min-h-screen bg-[#f8fbff]">
     <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r border-border bg-white px-5 py-6 lg:flex">
-      <Link href="/" className="flex items-center gap-3 px-2" aria-label="SJ Inventory home">
-        <span className="flex size-10 items-center justify-center rounded-xl bg-primary text-white"><Boxes size={22} /></span>
-        <span><span className="block text-[15px] font-bold tracking-tight text-foreground">SJ Inventory</span><span className="mt-0.5 block text-xs text-muted">Inventory and logistics</span></span>
+      <Link href="/" className="flex min-h-10 items-center gap-3 px-2" aria-label="SJ Inventory home">
+        <Image src="/brand/sj-logo-240.png?v=2" width={48} height={32} alt="SJ Logistics" unoptimized className="h-8 w-12 shrink-0 object-contain" />
+        <span className="text-xs font-semibold tracking-tight text-foreground">Inventory</span>
       </Link>
       <p className="mb-3 mt-10 px-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">Business</p>
       <nav className="flex flex-col gap-1" aria-label="Main navigation"><NavLinks section={section} /></nav>
@@ -41,7 +42,7 @@ export function AppShell({ section = "Home" }: { section?: string }) {
 
     <div className="lg:pl-64">
       <header className="sticky top-0 z-10 flex h-[68px] items-center justify-between border-b border-border bg-white/95 px-4 backdrop-blur sm:px-7 lg:px-10">
-        <div className="flex items-center gap-3 lg:hidden"><span className="flex size-9 items-center justify-center rounded-xl bg-primary text-white"><Boxes size={20} /></span><span className="text-sm font-bold tracking-tight">SJ Inventory</span></div>
+        <div className="flex items-center gap-3 lg:hidden"><Image src="/brand/sj-logo-240.png?v=2" width={48} height={32} alt="SJ Logistics" unoptimized className="h-8 w-12 shrink-0 object-contain" /><span className="text-sm font-semibold tracking-tight">Inventory</span></div>
         <div className="hidden items-center gap-2 text-sm text-muted lg:flex"><span>Home</span><span className="text-slate-300">/</span><span className="font-medium text-foreground">{section}</span></div>
         <div className="ml-auto flex items-center gap-3"><UploadStatus /><Link href="/settings" aria-label="Account settings" className="flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">SJ</Link></div>
       </header>
