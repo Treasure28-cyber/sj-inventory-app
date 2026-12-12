@@ -1,6 +1,8 @@
 import { createClient } from "@supabase/supabase-js";
 import Papa from "papaparse";
 import { NextResponse, type NextRequest } from "next/server";
+import { hasValidCronAuthorization } from "../../../../lib/cron-auth";
+import { neutralizeSpreadsheetRecord } from "../../../../lib/spreadsheet-safety";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -12,7 +14,7 @@ const columns = [
 
 export async function GET(request: NextRequest) {
   const cronSecret = process.env.CRON_SECRET;
-  if (!cronSecret || request.headers.get("authorization") !== `Bearer ${cronSecret}`) {
+  if (!hasValidCronAuthorization(request.headers.get("authorization"), cronSecret)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -35,7 +37,7 @@ export async function GET(request: NextRequest) {
         .order("id", { ascending: true })
         .range(offset, offset + 999);
       if (error) throw error;
-      movements.push(...(data as unknown as Record<string, unknown>[]));
+      movements.push(...(data as unknown as Record<string, unknown>[]).map(neutralizeSpreadsheetRecord));
       if (data.length < 1000) break;
     }
 

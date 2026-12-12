@@ -1,5 +1,6 @@
 import { createElement } from "react";
 import type { ExportColumn, ExportGroup } from "./export-types";
+import { neutralizeSpreadsheetFormula, neutralizeSpreadsheetRecord } from "./spreadsheet-safety";
 
 function saveBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -24,11 +25,11 @@ function sheetName(name: string, used: Set<string>) {
 
 export async function downloadCsv(filename: string, columns: ExportColumn[], groups: ExportGroup[]) {
   const Papa = await import("papaparse");
-  const fields = ["Client", ...columns.map((column) => column.header)];
+  const fields = ["Client", ...columns.map((column) => column.header)].map(neutralizeSpreadsheetFormula);
   const rows = groups.flatMap((group) => group.rows.map((row) => {
     const exported: Record<string, string | number> = { Client: group.name };
     for (const column of columns) exported[column.header] = row[column.key] ?? "";
-    return exported;
+    return neutralizeSpreadsheetRecord(exported) as Record<string, string | number>;
   }));
   const csv = Papa.unparse({ fields, data: rows });
   saveBlob(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }), `${filename}.csv`);
@@ -44,8 +45,8 @@ export async function downloadExcel(filename: string, columns: ExportColumn[], g
 
   for (const group of sheets) {
     const worksheet = workbook.addWorksheet(sheetName(group.name, usedNames));
-    worksheet.columns = [{ header: "Client", key: "client", width: Math.min(34, Math.max(16, group.name.length + 2)) }, ...columns.map((column) => ({ header: column.header, key: column.key, width: column.width ?? 18 }))];
-    for (const row of group.rows) worksheet.addRow({ client: group.name, ...row });
+    worksheet.columns = [{ header: neutralizeSpreadsheetFormula("Client"), key: "client", width: Math.min(34, Math.max(16, group.name.length + 2)) }, ...columns.map((column) => ({ header: neutralizeSpreadsheetFormula(column.header), key: column.key, width: column.width ?? 18 }))];
+    for (const row of group.rows) worksheet.addRow(neutralizeSpreadsheetRecord({ client: group.name, ...row }));
     worksheet.getRow(1).font = { bold: true, color: { argb: "FF1E40AF" } };
     worksheet.getRow(1).fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFEFF6FF" } };
     worksheet.views = [{ state: "frozen", ySplit: 1 }];
