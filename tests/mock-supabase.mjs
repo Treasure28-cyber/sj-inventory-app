@@ -8,6 +8,8 @@ const riderId = "55555555-5555-4555-8555-555555555555";
 const runId = "66666666-6666-4666-8666-666666666666";
 const dispatchLineId = "77777777-7777-4777-8777-777777777777";
 const token = "e2e-access-token";
+const passwordTestToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJleHAiOjE4OTM0NTYwMDAsInJvbGUiOiJhdXRoZW50aWNhdGVkIiwiYXVkIjoiYXV0aGVudGljYXRlZCJ9.mock-signature";
+const acceptedTokens = new Set([token, passwordTestToken]);
 const now = new Date();
 const movements = [{
   id: "88888888-8888-4888-8888-888888888888",
@@ -76,11 +78,11 @@ const server = http.createServer(async (request, response) => {
   }
   if (url.pathname === "/auth/v1/token" && url.searchParams.get("grant_type") === "refresh_token") return json(response, 200, session());
   if (url.pathname === "/auth/v1/user") {
-    if (request.headers.authorization !== `Bearer ${token}`) return json(response, 401, { message: "Invalid token" });
+    if (!acceptedTokens.has(request.headers.authorization?.replace(/^Bearer /, ""))) return json(response, 401, { message: "Invalid token" });
     return json(response, 200, session().user);
   }
   if (!url.pathname.startsWith("/rest/v1/")) return json(response, 404, { message: "Not found" });
-  if (request.headers.authorization !== `Bearer ${token}`) return json(response, 401, { message: "Unauthorized" });
+  if (!acceptedTokens.has(request.headers.authorization?.replace(/^Bearer /, ""))) return json(response, 401, { message: "Unauthorized" });
 
   const table = url.pathname.slice("/rest/v1/".length);
   if (table === "members") return json(response, 200, [{ workspace_id: workspaceId, user_id: userId, role: "owner" }]);

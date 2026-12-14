@@ -1,6 +1,7 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 async function signIn(page: Page) {
+  await page.addInitScript(() => localStorage.setItem("sj-guide-seen:22222222-2222-4222-8222-222222222222", "1"));
   await page.route("**/auth/v1/token*", async (route) => {
     if (route.request().method() === "OPTIONS") return route.continue();
     const now = new Date().toISOString();

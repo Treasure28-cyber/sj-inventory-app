@@ -5,6 +5,8 @@ import { ReceivePage } from "@/components/receive-page";
 import { WorkspacePage } from "@/components/workspace-page";
 import { UploadStatus } from "@/components/upload-status";
 import { CloseDayPage } from "@/components/close-day-page";
+import { createClient } from "@/lib/supabase/server";
+import { displayNameFromMetadata, initialsFromName } from "@/lib/account-profile";
 import { ArrowLeftRight, Boxes, ClipboardList, LayoutDashboard, Package, Plus, Settings, Truck } from "lucide-react";
 
 const navigation = [
@@ -25,7 +27,11 @@ function NavLinks({ section, mobile = false, labels }: { section: string; mobile
   });
 }
 
-export function AppShell({ section = "Home" }: { section?: string }) {
+export async function AppShell({ section = "Home" }: { section?: string }) {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  const accountName = displayNameFromMetadata(user?.user_metadata, user?.email);
+  const accountInitials = initialsFromName(accountName);
   return <div className="min-h-screen bg-[#f8fbff]">
     <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r border-border bg-white px-5 py-6 lg:flex">
       <Link href="/" className="flex min-h-10 items-center gap-3 px-2" aria-label="SJ Inventory home">
@@ -36,7 +42,7 @@ export function AppShell({ section = "Home" }: { section?: string }) {
       <nav className="flex flex-col gap-1" aria-label="Main navigation"><NavLinks section={section} /></nav>
       <div className="mt-auto rounded-2xl border border-border bg-surface p-4"><div className="flex items-center gap-2 text-sm font-semibold text-primary-dark"><Truck size={17} /> Daily operations</div><p className="mt-2 text-xs leading-5 text-muted">Keep each client’s stock movement in one place.</p></div>
       <Link href="/settings" aria-label="Account settings" className="mt-4 flex min-h-12 items-center gap-3 rounded-xl px-3 text-sm text-muted hover:bg-surface hover:text-foreground">
-        <span className="flex size-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-white">SJ</span><span className="flex-1"><span className="block font-semibold text-foreground">Account settings</span><span className="block text-xs">Business owner</span></span><Settings size={16} />
+        <span className="flex size-8 items-center justify-center rounded-full bg-primary text-xs font-semibold text-white">{accountInitials}</span><span className="flex-1"><span className="block font-semibold text-foreground">{accountName}</span><span className="block text-xs">Account settings</span></span><Settings size={16} />
       </Link>
     </aside>
 
@@ -44,7 +50,7 @@ export function AppShell({ section = "Home" }: { section?: string }) {
       <header className="sticky top-0 z-10 flex h-[68px] items-center justify-between border-b border-border bg-white/95 px-4 backdrop-blur sm:px-7 lg:px-10">
         <div className="flex items-center gap-3 lg:hidden"><Image src="/brand/sj-logo-240.png?v=2" width={48} height={32} alt="SJ Logistics" unoptimized className="h-8 w-12 shrink-0 object-contain" /><span className="text-sm font-semibold tracking-tight">Inventory</span></div>
         <div className="hidden items-center gap-2 text-sm text-muted lg:flex"><span>Home</span><span className="text-slate-300">/</span><span className="font-medium text-foreground">{section}</span></div>
-        <div className="ml-auto flex items-center gap-3"><UploadStatus /><Link href="/settings" aria-label="Account settings" className="flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">SJ</Link></div>
+        <div className="ml-auto flex items-center gap-3"><UploadStatus /><Link href="/settings" aria-label={`Account settings for ${accountName}`} className="flex size-9 items-center justify-center rounded-full bg-blue-100 text-xs font-semibold text-primary-dark lg:hidden">{accountInitials}</Link></div>
       </header>
       <main className="mx-auto w-full max-w-[1440px] px-4 pb-28 pt-7 sm:px-7 sm:pt-9 lg:px-10 lg:pb-12">
         {section === "Close day" ? <CloseDayPage /> : section === "Home" ? <WorkspacePage section="Home" /> : section === "Dispatch" ? <DispatchPage /> : section === "Receive" ? <ReceivePage /> : section === "Stock" ? <WorkspacePage section="Stock" /> : section === "History" ? <WorkspacePage section="History" /> : <WorkspacePage section="Reports" />}

@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { PwaRegistration } from "@/components/pwa-registration";
 import { SessionMonitor } from "@/components/session-monitor";
+import { FirstRunGuide } from "@/components/first-run-guide";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -28,7 +29,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}<PwaRegistration /><SessionMonitor /></body>
+      <body>{children}<PwaRegistration /><SessionMonitor /><FirstRunGuide /></body>
     </html>
   );
 }

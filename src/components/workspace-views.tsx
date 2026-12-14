@@ -29,6 +29,7 @@ import type { ExportColumn, ExportGroup, ExportRow } from "@/lib/export-types";
 import { buildDailyReportRows, type DailyDelivery, type DailyMovement, type DailyReportProduct } from "@/lib/daily-report";
 import { isAuthenticationError, redirectToSignIn, requireActiveSession } from "@/lib/auth-session";
 import { fetchAllPages } from "@/lib/supabase-pagination";
+import { displayNameFromMetadata, shouldNudgePassword } from "@/lib/account-profile";
 
 type MovementType = "in" | "out" | "return" | "adjust";
 type Section = "Home" | "Stock" | "History" | "Reports";
@@ -332,6 +333,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const [metricError, setMetricError] = useState("");
   const [metricErrorDetail, setMetricErrorDetail] = useState("");
   const [metricRefreshKey, setMetricRefreshKey] = useState(0);
+  const [accountName, setAccountName] = useState("");
+  const [showPasswordNudge, setShowPasswordNudge] = useState(false);
   const today = new Date();
   const todayLabel = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(today);
   const byItem = new Map(data.items.map((item) => [item.id, item]));
@@ -350,6 +353,16 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   const shownRecent = [...recentRows, ...movements.filter((row) => !online || row.syncStatus !== "synced")]
     .filter((row, index, rows) => rows.findIndex((other) => other.id === row.id) === index)
     .sort(compareMovementEntryTime).slice(0, 5);
+
+  useEffect(() => {
+    let alive = true;
+    void supabase.auth.getUser().then(({ data: { user } }) => {
+      if (!alive || !user) return;
+      setAccountName(displayNameFromMetadata(user.user_metadata, user.email));
+      setShowPasswordNudge(shouldNudgePassword(user.user_metadata));
+    });
+    return () => { alive = false; };
+  }, [supabase]);
 
   useEffect(() => {
     if (!workspaceId) { setRiderBalanceConfirmed(false); return; }
@@ -425,7 +438,8 @@ function HomeDashboard({ data }: { data: InventoryData }) {
   };
 
   return <>
-    <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">Inventory today</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
+    <div><p className="text-sm font-medium text-primary">{todayLabel}</p><h1 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-[30px]">{accountName ? `Hello, ${accountName}` : "Inventory today"}</h1><p className="mt-1.5 text-sm text-muted">A clear view of what came in, went out, and what remains.</p></div>
+    {showPasswordNudge && <div role="status" className="mt-5 flex items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"><p>Please set your own password. Go to <Link className="font-semibold underline" href="/settings#change-password">Settings &gt; Change password</Link>.</p><button type="button" aria-label="Dismiss password reminder" onClick={() => setShowPasswordNudge(false)} className="rounded px-2 font-semibold">Dismiss</button></div>}
     <section className="mt-5 flex flex-wrap gap-3"><Link href="/record" className="flex min-h-14 items-center justify-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-white hover:bg-primary-dark sm:px-8"><ArrowUpFromLine size={18} />Dispatch goods</Link><Link href="/settlements" className="flex min-h-14 items-center justify-center gap-2 rounded-xl border border-primary bg-white px-4 text-sm font-semibold text-primary hover:bg-blue-50 sm:px-8"><ArrowDownToLine size={17} />Close day{stillWithRiders > 0 && <span className="rounded-full bg-blue-100 px-2 py-0.5 text-xs">{ridersOutside} {ridersOutside === 1 ? "rider has" : "riders have"} goods outside</span>}</Link></section>
     {showingStaleData ? <StaleDataNotice onRetry={retryHome} /> : (data.error || metricError) && <div className="mt-5"><ActionFeedback kind="error" message={data.error || metricError} details={data.error ? data.errorDetail || undefined : metricErrorDetail || undefined} onDismiss={data.error ? data.dismissError : () => setMetricError("")} actionLabel="Try again" onAction={data.error ? () => void data.refreshOnline().catch(() => {}) : () => setMetricRefreshKey((key) => key + 1)} /></div>}
     <section className="mt-7 rounded-2xl border border-border bg-white p-5"><h2>Today</h2><div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-5"><div><p>Received today</p><p>{formatQuantity(received)}</p></div><div><p>Went out today</p><p>{formatQuantity(dispatched)}</p></div><div><p>Came back today</p><p>{formatQuantity(returnedToday)}</p></div><div><p>Delivered today</p><p>{riderBalanceConfirmed ? formatQuantity(deliveredToday) : "Cannot confirm deliveries"}</p></div><div><p>Still with riders</p><p>{riderBalanceConfirmed ? formatQuantity(stillWithRiders) : "Cannot confirm what is still out"}</p></div></div></section><section className="mt-4 rounded-2xl border border-border bg-white p-5"><h2>On hand</h2><p className="mt-1 text-xs text-muted">Across all clients · {homeClientCount} {homeClientCount === 1 ? "client" : "clients"}</p><div className="mt-3 flex flex-wrap gap-x-6 gap-y-2">{totalsByUnit.length ? totalsByUnit.map(([unit, total]) => <p key={unit}>{formatQuantity(total)} {unit}</p>) : <p>0</p>}</div></section>

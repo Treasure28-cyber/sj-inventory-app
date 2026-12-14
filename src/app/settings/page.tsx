@@ -6,6 +6,9 @@ import { RiderManagement } from "@/components/rider-management";
 import { FeedbackPreferences } from "@/components/feedback-preferences";
 import { ExportAllData, SignOutConfirmation } from "@/components/settings-actions";
 import { UploadStatus } from "@/components/upload-status";
+import { AccountSecurity } from "@/components/account-security";
+import { displayNameFromMetadata, initialsFromName } from "@/lib/account-profile";
+import { ShowGuideAgainButton } from "@/components/first-run-guide";
 
 // Settings is personalized and reads the signed-in user's request cookies.
 export const dynamic = "force-dynamic";
@@ -15,10 +18,8 @@ export default async function SettingsPage() {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) redirect("/login");
 
-  const metadataName = [user.user_metadata?.full_name, user.user_metadata?.name, user.user_metadata?.display_name]
-    .find((value) => typeof value === "string" && value.trim());
-  const displayName = typeof metadataName === "string" ? metadataName.trim() : user.email?.split("@")[0] ?? "Workspace member";
-  const initials = displayName.split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "SJ";
+  const displayName = displayNameFromMetadata(user.user_metadata, user.email);
+  const initials = initialsFromName(displayName);
   const { data: membership } = await supabase.from("members")
     .select("workspace_id,role")
     .eq("user_id", user.id)
@@ -42,6 +43,8 @@ export default async function SettingsPage() {
           <div className="min-w-0"><h2 className="truncate text-lg font-semibold text-foreground sm:text-xl">{displayName}</h2><p className="mt-1 break-all text-sm text-muted">{user.email}</p><p className="mt-1 text-sm text-muted">{workspaceDetails || "No business linked"}</p></div>
         </div>
       </section>
+      <AccountSecurity initialName={displayName} />
+      <section className="mt-5 flex flex-col gap-3 rounded-2xl border border-border bg-white p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6"><div><h2 className="text-sm font-semibold text-foreground">First-time guide</h2><p className="mt-1 text-sm text-muted">Review the main parts of SJ Inventory.</p></div><ShowGuideAgainButton /></section>
       <RiderManagement />
       <FeedbackPreferences />
       <UploadStatus settings />
