@@ -1,4 +1,4 @@
-const CACHE_NAME = "sj-inventory-shell-v4";
+const CACHE_NAME = "sj-inventory-shell-v5";
 const SHELL_FILES = ["/offline.html", "/manifest.webmanifest?v=2", "/brand/icon-192.png?v=2", "/brand/icon-512.png?v=2"];
 const SHELL_PATHS = new Set(SHELL_FILES.map((file) => new URL(file, self.location.origin).pathname));
 
